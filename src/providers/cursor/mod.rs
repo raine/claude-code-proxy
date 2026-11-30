@@ -39,6 +39,9 @@ use crate::providers::cursor::tool_bridge::{
     BridgeRegistry, LiveBridge, PumpOutcome, advertised_tool_names, can_bridge_cursor_native_tools,
     drain_to_turn_end, pump_live_bridge,
 };
+use crate::providers::translate_shared::{
+    claude_background_fork_label, claude_ephemeral_fork_in_content,
+};
 
 /// How long a run stopped on a text-channel tool call may take to finish its
 /// turn. The agent was told to stop after the call, so this is a safety net.
@@ -147,7 +150,10 @@ impl Provider for CursorProvider {
             && can_bridge_cursor_native_tools(&body, Some(&session_id))
         {
             let allowed = advertised_tool_names(&body);
-            let keep = crate::config::cursor_continuation();
+            // A Claude Code background fork carries another stream's transcript:
+            // each of its turns runs as its own fresh conversation and never
+            // resumes, replaces or stores one.
+            let keep = crate::config::cursor_continuation() && !is_background_fork_turn(&body);
             let segment = keep.then(|| Segment::for_request(&session_id, &body));
             let resume = match keep {
                 true => continuation::resume(&session_id, &body).await,
@@ -381,11 +387,48 @@ fn live_session_id(ctx: &RequestContext) -> Option<String> {
 }
 
 /// The parked run this request answers, with the messages that resume it.
+///
+/// A Claude Code background fork (progress summaries, prompt suggestions, away
+/// summaries, `/btw` side questions, renames, memory extraction and
+/// consolidation) never claims a run: it resends the main thread's or a
+/// subagent's transcript, so it would take (or drop) the run that stream is
+/// waiting in.
 fn claim_parked_run(
     ctx: &RequestContext,
     body: &MessagesRequest,
 ) -> Option<(LiveBridge, Vec<proto::AgentClientMessage>)> {
+    if claude_background_fork_label(body).is_some() {
+        return None;
+    }
     BridgeRegistry::claim(&live_session_id(ctx)?, body)
+}
+
+/// Whether this request is a turn of a Claude Code background fork: its own
+/// prompt, or a later turn that carries the results of the fork's tool calls.
+///
+/// A later turn ends in `tool_result` blocks, so the fork marker sits in the
+/// prompt that started the tool loop: the latest user message without a
+/// `tool_result`. Such a turn shares the main thread's session, model, system
+/// prompt and tools, so without this check it would resume (and replace) the
+/// main thread's stored conversation.
+fn is_background_fork_turn(body: &MessagesRequest) -> bool {
+    claude_background_fork_label(body).is_some()
+        || body
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user" && !carries_tool_result(&message.content))
+            .and_then(|message| claude_ephemeral_fork_in_content(&message.content))
+            .is_some()
+}
+
+/// Whether a message's content holds a `tool_result` block.
+fn carries_tool_result(content: &serde_json::Value) -> bool {
+    content.as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+    })
 }
 
 /// Stream the run's SSE to the client as it is produced.
@@ -656,5 +699,86 @@ mod tests {
         assert!(models.contains(&"cursor-agent".to_string()));
         assert!(models.contains(&"cursor-plan".to_string()));
         assert!(models.contains(&"cursor-ask".to_string()));
+    }
+
+    /// A Claude Code background fork resends its stream's transcript, tool
+    /// call included (sometimes with that call's result), while the stream's
+    /// run waits for the result. The fork must neither resume nor drop that
+    /// run, so the stream's next real request still resumes it.
+    #[tokio::test]
+    async fn a_background_fork_leaves_the_parked_run_for_its_stream() {
+        use crate::providers::cursor::tool_bridge::{TEST_REGISTRY_LOCK, park_test_run};
+
+        let _lock = TEST_REGISTRY_LOCK.lock().unwrap();
+        BridgeRegistry::clear();
+        park_test_run("session-summary", Some("toolu_a"));
+        let ctx = RequestContext {
+            req_id: "req-1".to_string(),
+            session_id: Some("session-summary".to_string()),
+            session_seq: None,
+            provider: "cursor".to_string(),
+            traffic: None,
+            monitor: None,
+        };
+        let request = |last_user: serde_json::Value| -> MessagesRequest {
+            serde_json::from_value(serde_json::json!({
+                "model": "cursor:gpt-5.5",
+                "stream": true,
+                "tools": [{"name": "Read", "description": "read", "input_schema": {}}],
+                "messages": [
+                    {"role": "user", "content": "read a"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_a", "name": "Read", "input": {}}
+                    ]},
+                    {"role": "user", "content": last_user}
+                ]
+            }))
+            .unwrap()
+        };
+
+        let forks = [
+            (
+                "progress summary",
+                serde_json::json!(
+                    "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools."
+                ),
+            ),
+            (
+                "progress summary after the tool result",
+                serde_json::json!([
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": "text"},
+                    {"type": "text", "text": "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools."}
+                ]),
+            ),
+            (
+                "prompt suggestion",
+                serde_json::json!(
+                    "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"
+                ),
+            ),
+            (
+                "side question",
+                serde_json::json!([
+                    {"type": "text", "text": "<system-reminder>\nThis is a one-off response - there will be no follow-up turns\n</system-reminder>\nWhat port does it use?"}
+                ]),
+            ),
+        ];
+        for (name, last_user) in forks {
+            let fork = request(last_user);
+            assert!(claim_parked_run(&ctx, &fork).is_none(), "{name}");
+            assert_eq!(
+                BridgeRegistry::active_count(),
+                1,
+                "the run stays parked after the {name}"
+            );
+        }
+
+        let next = request(serde_json::json!([
+            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "text"}
+        ]));
+        let (bridge, _) = claim_parked_run(&ctx, &next).expect("the stream resumes its run");
+        assert_eq!(bridge.pending.unwrap().tool_use_id, "toolu_a");
+
+        BridgeRegistry::clear();
     }
 }
