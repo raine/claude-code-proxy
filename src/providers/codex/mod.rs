@@ -40,7 +40,8 @@ use self::auth::token_store::file_store;
 use self::client::CodexHttpClient;
 use self::compaction::{
     CompactionAttempt, CompactionError, abort_compaction_attempt, activate_compaction,
-    apply_compaction_replay, begin_compaction, request_compaction, store_compaction,
+    apply_compaction_replay, begin_compaction, peek_compaction_replay, request_compaction,
+    store_compaction,
 };
 use self::continuation::{
     ContinuationReservation, abort_continuation_for_owner, continuation_candidate_for_owner,
@@ -55,7 +56,8 @@ use self::translate::model_allowlist::{
 };
 use self::translate::reducer::finish_metadata_from_upstream;
 use self::translate::request::{
-    TranslateOptions, has_hosted_web_search, is_compact_messages_request, translate_request,
+    TranslateOptions, claude_ephemeral_fork_label, has_hosted_web_search,
+    is_compact_messages_request, translate_request,
 };
 
 const MAX_RETRYABLE_LIVE_STREAM_RETRIES: u32 = 10;
@@ -87,6 +89,18 @@ impl CodexProvider {
         Self {
             client: Arc::new(CodexHttpClient::new()),
         }
+    }
+}
+
+fn fork_isolated_conversation_identity(
+    conversation_identity: Option<ConversationIdentity>,
+    fork_label: Option<&str>,
+) -> Option<ConversationIdentity> {
+    match (conversation_identity, fork_label) {
+        (Some(ConversationIdentity::Main(session_id)), Some(label)) => {
+            Some(ConversationIdentity::Agent(session_id, label.to_string()))
+        }
+        (identity, _) => identity,
     }
 }
 
@@ -218,6 +232,11 @@ impl CodexProvider {
         };
 
         let compact_boundary = is_compact_messages_request(&body);
+        let fork_label = (!compact_boundary)
+            .then(|| claude_ephemeral_fork_label(&body))
+            .flatten();
+        let conversation_identity =
+            fork_isolated_conversation_identity(conversation_identity, fork_label);
         let server_compaction_enabled = config::codex_server_compaction();
         let mut compaction_attempt = None;
         if !server_compaction_enabled && let Some(session_id) = ctx.session_id.as_deref() {
@@ -277,6 +296,10 @@ impl CodexProvider {
                         Some(&error.to_string()),
                     );
                 }
+            }
+        } else if server_compaction_enabled && !compact_boundary && fork_label.is_some() {
+            if let Some(replayed) = peek_compaction_replay(ctx.session_id.as_deref(), &translated) {
+                translated = replayed;
             }
         } else if server_compaction_enabled
             && !compact_boundary
@@ -876,7 +899,7 @@ async fn live_stream_response(
                     empty_completion_attempts = 0;
                 }
                 let dropped = drop_live_continuation_for_retry(&mut continuation);
-                if full_context_retry_attempted && client::is_continuation_retry_error(&error) {
+                if full_context_retry_attempted && is_missing_previous_response_error(&error) {
                     cleanup.abort();
                     return map_codex_error_to_response(&error);
                 }
@@ -1104,12 +1127,157 @@ async fn live_stream_response_once(
     )
 }
 
+const MAX_PASSIVE_REMINDER_BLOCK_BYTES: usize = 4096;
+const MAX_PASSIVE_REMINDER_SEGMENT_BYTES: usize = 512;
+const MAX_PASSIVE_REMINDER_SEGMENTS: usize = 8;
+const MAX_TRAILING_PASSIVE_REMINDER_MESSAGES: usize = 8;
+
+fn is_ascii_uint(s: &str) -> bool {
+    (1..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_ascii_int(s: &str) -> bool {
+    is_ascii_uint(s.strip_prefix('-').unwrap_or(s))
+}
+
+fn is_js_number(s: &str) -> bool {
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    };
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((whole, frac)) => is_ascii_uint(whole) && is_ascii_uint(frac),
+        None => is_ascii_uint(mantissa),
+    };
+    let exp_ok = match exp {
+        Some(exp_part) => is_ascii_uint(exp_part.strip_prefix(['+', '-']).unwrap_or(exp_part)),
+        None => true,
+    };
+    mantissa_ok && exp_ok
+}
+
+fn is_signed_js_number(s: &str) -> bool {
+    is_js_number(s.strip_prefix('-').unwrap_or(s))
+}
+
+fn is_compact_tokens(s: &str) -> bool {
+    let core = s.strip_suffix(['k', 'm', 'b', 'q', 't']).unwrap_or(s);
+    match core.split_once('.') {
+        Some((whole, frac)) => is_ascii_uint(whole) && is_ascii_uint(frac),
+        None => is_ascii_uint(core),
+    }
+}
+
+/// Strictly matches passive numeric/telemetry `<system-reminder>` bodies emitted by
+/// Claude Code (`total_tokens_reminder`, `token_usage`, `budget_usd`, `output_token_usage`).
+/// Rejects hook outputs, queued user commands, and any multi-line or unknown text.
+/// Note: Anthropic `Message` carries only `role` and `content`, so this is a narrow
+/// lexical allowlist rather than authenticated provenance.
+fn is_passive_claude_code_telemetry_reminder(body: &str) -> bool {
+    if body.contains('\n') || body.contains('\r') {
+        return false;
+    }
+    if let Some(tokens) = body
+        .strip_prefix("<total_tokens>")
+        .and_then(|s| s.strip_suffix(" tokens left</total_tokens>"))
+    {
+        return tokens == "Infinite" || is_ascii_uint(tokens);
+    }
+    if let Some(rest) = body.strip_prefix("Token usage: ")
+        && let Some((counts, rem)) = rest.split_once("; ")
+        && let Some((used, total)) = counts.split_once('/')
+        && let Some(rem) = rem.strip_suffix(" remaining")
+    {
+        return is_ascii_uint(used) && is_ascii_uint(total) && is_ascii_int(rem);
+    }
+    if let Some(rest) = body.strip_prefix("USD budget: $")
+        && let Some((counts, rem)) = rest.split_once("; $")
+        && let Some((used, total)) = counts.split_once("/$")
+        && let Some(rem) = rem.strip_suffix(" remaining")
+    {
+        return is_js_number(used) && is_js_number(total) && is_signed_js_number(rem);
+    }
+    if let Some(rest) = body.strip_prefix("Output tokens \u{2014} turn: ")
+        && let Some((turn, session)) = rest.split_once(" \u{00b7} session: ")
+    {
+        let turn_ok = match turn.split_once(" / ") {
+            Some((used, budget)) => is_compact_tokens(used) && is_compact_tokens(budget),
+            None => is_compact_tokens(turn),
+        };
+        return turn_ok && is_compact_tokens(session);
+    }
+    false
+}
+
+fn is_ignorable_tool_tail_text(text: &str) -> bool {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    if rest.len() > MAX_PASSIVE_REMINDER_BLOCK_BYTES {
+        return false;
+    }
+    let mut segments = 0_usize;
+    while !rest.is_empty() {
+        if segments >= MAX_PASSIVE_REMINDER_SEGMENTS {
+            return false;
+        }
+        let Some(after_open) = rest.strip_prefix("<system-reminder>") else {
+            return false;
+        };
+        let Some((inner, after_close)) = after_open.split_once("</system-reminder>") else {
+            return false;
+        };
+        if inner.len() > MAX_PASSIVE_REMINDER_SEGMENT_BYTES || inner.contains("<system-reminder") {
+            return false;
+        }
+        if !is_passive_claude_code_telemetry_reminder(inner.trim()) {
+            return false;
+        }
+        segments += 1;
+        rest = after_close.trim_start();
+    }
+    segments > 0
+}
+
+fn is_passive_reminder_only_user_message(message: &crate::anthropic::schema::Message) -> bool {
+    if message.role != "user" {
+        return false;
+    }
+    match &message.content {
+        serde_json::Value::String(text) => is_ignorable_tool_tail_text(text),
+        serde_json::Value::Array(blocks) => {
+            !blocks.is_empty()
+                && blocks.iter().all(|block| {
+                    block.get("type").and_then(|v| v.as_str()) == Some("text")
+                        && block
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_ignorable_tool_tail_text)
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Empty success is eligible only when the last exchange resolves every tool call.
-/// Text and system messages may contain new instructions, even when added by hooks.
+/// Text and system messages remain instructions (even when described as hook output),
+/// except for whitespace and passive Claude Code runtime telemetry `<system-reminder>` blocks.
 fn tail_is_successful_tool_result(body: &MessagesRequest) -> bool {
     use std::collections::HashSet;
 
-    let [.., assistant, user] = body.messages.as_slice() else {
+    let mut messages = body.messages.as_slice();
+    let mut peeled = 0_usize;
+    while peeled < MAX_TRAILING_PASSIVE_REMINDER_MESSAGES
+        && messages
+            .last()
+            .is_some_and(is_passive_reminder_only_user_message)
+    {
+        messages = &messages[..messages.len() - 1];
+        peeled += 1;
+    }
+
+    let [.., assistant, user] = messages else {
         return false;
     };
     if assistant.role != "assistant" || user.role != "user" {
@@ -1143,7 +1311,7 @@ fn tail_is_successful_tool_result(body: &MessagesRequest) -> bool {
                 if block
                     .get("text")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|text| text.trim().is_empty()) => {}
+                    .is_some_and(is_ignorable_tool_tail_text) => {}
             Some("tool_result") => {
                 if !matches!(
                     block.get("is_error"),
@@ -2156,6 +2324,55 @@ mod tests {
             .unwrap()
             .push(serde_json::json!({"type":"text","text":" \n\t"}));
         assert!(tail_is_successful_tool_result(&make(whitespace)));
+        for passive in [
+            "<system-reminder>\n<total_tokens>14979160 tokens left</total_tokens>\n</system-reminder>",
+            "<system-reminder><total_tokens>Infinite tokens left</total_tokens></system-reminder>",
+            "<system-reminder>\nToken usage: 69174/200000; 130826 remaining\n</system-reminder>",
+            "<system-reminder>\nToken usage: 200042/200000; -42 remaining\n</system-reminder>",
+            "<system-reminder>\nUSD budget: $1.2345/$10; $-0.5 remaining\n</system-reminder>",
+            "<system-reminder>\nUSD budget: $1e-4/$10.00; $9.9999 remaining\n</system-reminder>",
+            "<system-reminder>\nOutput tokens \u{2014} turn: 120 / 4.1k \u{00b7} session: 15.2k\n</system-reminder>",
+            "<system-reminder>\nOutput tokens \u{2014} turn: 0 \u{00b7} session: 950\n</system-reminder>",
+            "<system-reminder>\n<total_tokens>100 tokens left</total_tokens>\n</system-reminder>\n\n<system-reminder>\nToken usage: 1/200000; 199999 remaining\n</system-reminder>",
+        ] {
+            let mut with_passive = results.clone();
+            with_passive
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"type":"text","text":passive}));
+            assert!(
+                tail_is_successful_tool_result(&make(with_passive)),
+                "expected passive telemetry reminder to stay eligible: {passive}"
+            );
+        }
+        // Multiple passive text blocks inside the tool_result user message
+        {
+            let mut multi_blocks = results.clone();
+            let arr = multi_blocks.as_array_mut().unwrap();
+            arr.push(serde_json::json!({"type":"text","text":"<system-reminder>\n<total_tokens>14979160 tokens left</total_tokens>\n</system-reminder>"}));
+            arr.push(serde_json::json!({"type":"text","text":"<system-reminder>\nOutput tokens \u{2014} turn: 120 \u{00b7} session: 950\n</system-reminder>"}));
+            assert!(tail_is_successful_tool_result(&make(multi_blocks)));
+        }
+        // Trailing role="user" messages containing exclusively passive telemetry reminders
+        for trailing_content in [
+            serde_json::json!(
+                "<system-reminder>\n<total_tokens>14979160 tokens left</total_tokens>\n</system-reminder>"
+            ),
+            serde_json::json!([
+                {"type":"text","text":"<system-reminder>\n<total_tokens>14979160 tokens left</total_tokens>\n</system-reminder>"},
+                {"type":"text","text":"   \n  "}
+            ]),
+        ] {
+            let mut body = make(results.clone());
+            let trailing =
+                request_with_tail(serde_json::json!([{"role":"user","content":trailing_content}]));
+            body.messages.extend(trailing.messages);
+            assert!(
+                tail_is_successful_tool_result(&body),
+                "expected trailing passive user message to stay eligible: {trailing_content}"
+            );
+        }
+
         let mut cases = vec![
             serde_json::json!([results[0]]),
             serde_json::json!([results[0], results[0]]),
@@ -2172,6 +2389,15 @@ mod tests {
         for text in [
             "continue working",
             "<system-reminder>PostToolUse hook: continue</system-reminder>",
+            "<system-reminder>\nSessionStart hook additional context: wrote 22 models\n</system-reminder>",
+            "<system-reminder>\nThe user sent a new message while you were working:\nstop\n</system-reminder>",
+            "<system-reminder><total_tokens>100 tokens left</total_tokens></system-reminder>\nplease continue",
+            "<system-reminder kind=\"meta\"><total_tokens>100 tokens left</total_tokens></system-reminder>",
+            "<system-reminder><system-reminder><total_tokens>100 tokens left</total_tokens></system-reminder></system-reminder>",
+            "<system-reminder><total_tokens>100 tokens left</total_tokens>",
+            "<system-reminder><total_tokens>100 tokens left</total_tokens> extra</system-reminder>",
+            "<system-reminder>Token usage: 10/20; 10 remaining\nextra line</system-reminder>",
+            "<system-reminder>USD budget: $1/$2; $1 remaining junk</system-reminder>",
         ] {
             let mut invalid = results.clone();
             invalid
@@ -2186,12 +2412,54 @@ mod tests {
                 "{case}"
             );
         }
+        // Unknown block type or non-string text after tool_result must be rejected
+        for bad_block in [
+            serde_json::json!({"type":"text","text":123}),
+            serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}),
+        ] {
+            let mut invalid = results.clone();
+            invalid.as_array_mut().unwrap().push(bad_block);
+            assert!(!tail_is_successful_tool_result(&make(invalid)));
+        }
         for role in ["user", "system"] {
             let mut body = make(results.clone());
             let trailing = request_with_tail(
                 serde_json::json!([{"role":role,"content":"PostToolUse hook: continue"}]),
             );
             body.messages.extend(trailing.messages);
+            assert!(!tail_is_successful_tool_result(&body));
+        }
+        // Trailing role="system" even with <total_tokens> must NOT be peeled
+        {
+            let mut body = make(results.clone());
+            let trailing = request_with_tail(serde_json::json!([
+                {"role":"system","content":"<system-reminder>\n<total_tokens>100 tokens left</total_tokens>\n</system-reminder>"}
+            ]));
+            body.messages.extend(trailing.messages);
+            assert!(!tail_is_successful_tool_result(&body));
+        }
+        // Empty trailing user message must NOT be peeled
+        {
+            let mut body = make(results.clone());
+            let trailing = request_with_tail(serde_json::json!([{"role":"user","content":[]}]));
+            body.messages.extend(trailing.messages);
+            assert!(!tail_is_successful_tool_result(&body));
+        }
+        // Passive reminder after ordinary user prompt (no tool_result) must remain ineligible
+        {
+            let body = request_with_tail(serde_json::json!([
+                {"role":"user","content":"please continue"},
+                {"role":"user","content":"<system-reminder>\n<total_tokens>14979160 tokens left</total_tokens>\n</system-reminder>"}
+            ]));
+            assert!(!tail_is_successful_tool_result(&body));
+        }
+        // Passive reminder after assistant text without tool_use must remain ineligible
+        {
+            let body = request_with_tail(serde_json::json!([
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":[{"type":"text","text":"hello"}]},
+                {"role":"user","content":"<system-reminder>\n<total_tokens>14979160 tokens left</total_tokens>\n</system-reminder>"}
+            ]));
             assert!(!tail_is_successful_tool_result(&body));
         }
     }
@@ -2504,8 +2772,27 @@ mod tests {
     }
 
     #[test]
-    fn terra_translation_preserves_model_and_tier_across_lanes() {
-        for requested in ["gpt-6.1-terra", "gpt-6.1-terra-fast"] {
+    fn translation_preserves_model_and_tier_across_lanes() {
+        for (requested, model, tier) in [
+            ("gpt-6.1-terra", "gpt-6.1-terra", None),
+            (
+                "gpt-6.1-terra-fast",
+                "gpt-6.1-terra",
+                Some(ServiceTier::Priority),
+            ),
+            (
+                "gpt-6.2-astra-fast",
+                "gpt-6.2-astra",
+                Some(ServiceTier::Priority),
+            ),
+            (
+                "gpt-6.2-sol-fast",
+                "gpt-6.2-sol",
+                Some(ServiceTier::Priority),
+            ),
+            ("gpt-6.2-astra", "gpt-6.2-astra", None),
+            ("gpt-6.2-sol", "gpt-6.2-sol", None),
+        ] {
             for hosted_search in [false, true] {
                 let tools = if hosted_search {
                     serde_json::json!([{"type":"web_search_20250305", "name":"web_search"}])
@@ -2526,14 +2813,9 @@ mod tests {
                     },
                 )
                 .unwrap();
-                assert_eq!(translated.model, "gpt-6.1-terra");
+                assert_eq!(translated.model, model, "{requested}");
                 assert_eq!(translated.client_metadata.is_some(), !hosted_search);
-                assert_eq!(
-                    translated.service_tier,
-                    requested
-                        .ends_with("-fast")
-                        .then_some(ServiceTier::Priority)
-                );
+                assert_eq!(translated.service_tier, tier, "{requested}");
             }
         }
     }
@@ -3354,5 +3636,306 @@ mod tests {
             Vec::new()
         ));
         websocket::invalidate_codex_websocket_pool_owner(&owner);
+    }
+
+    #[tokio::test]
+    async fn live_stream_retries_missing_terminal_after_full_context_retry_while_short_circuiting_missing_origin()
+     {
+        let _registry_guard = continuation::lock_continuation_registry_for_async_tests().await;
+        let _pool_guard = websocket::lock_codex_websocket_pool_for_tests().await;
+        // The single outer retry waits out the real first backoff step. The
+        // process-global zero-delay switch is not used here because unit tests
+        // share one process and other tests assert real delays.
+
+        // Case 1: establish pooled Turn 1 -> Turn 2 delta -> previous_response_not_found -> internal full-context retry -> WS closes before terminal -> outer retry succeeds.
+        {
+            let session_id = "live-full-context-terminal-retry";
+            let owner = ConversationIdentity::Main(session_id.to_string());
+            continuation::clear_continuation_for_owner(Some(&owner));
+            websocket::invalidate_codex_websocket_pool_owner(&owner);
+            let req1 = live_test_request("one");
+            let mut req2 = live_test_request("one");
+            req2.input
+                .push(translate::request::ResponsesInputItem::Message {
+                    role: "user".to_string(),
+                    content: vec![translate::request::ResponsesContentPart::InputText {
+                        text: "two".to_string(),
+                    }],
+                });
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                // Socket 1: Turn 1 succeeds and pools socket; Turn 2 delta arrives on same socket and gets previous_response_not_found.
+                let (s1, _) = listener.accept().await.unwrap();
+                let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+                let req_turn1 = next_live_websocket_request(&mut ws1).await;
+                assert!(req_turn1.get("previous_response_id").is_none());
+                emit_live_event(
+                    &mut ws1,
+                    &serde_json::json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_stale",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "turn1"}]
+                            }]
+                        }
+                    }),
+                )
+                .await;
+
+                let req_delta = next_live_websocket_request(&mut ws1).await;
+                assert_eq!(req_delta["previous_response_id"], "resp_stale");
+                emit_live_event(
+                    &mut ws1,
+                    &serde_json::json!({
+                        "type": "response.failed",
+                        "response": {
+                            "status": "failed",
+                            "error": {
+                                "status": 400,
+                                "code": "previous_response_not_found",
+                                "message": "previous response missing"
+                            }
+                        }
+                    }),
+                )
+                .await;
+
+                // Socket 2: in-socket full-context retry arrives, then close without terminal event.
+                let (s2, _) = listener.accept().await.unwrap();
+                let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+                let req_full = next_live_websocket_request(&mut ws2).await;
+                assert!(req_full.get("previous_response_id").is_none());
+                ws2.close(None).await.unwrap();
+                drop(ws2);
+
+                // Socket 3: outer retry in live_stream_response must succeed!
+                let (s3, _) = listener.accept().await.unwrap();
+                let mut ws3 = tokio_tungstenite::accept_async(s3).await.unwrap();
+                let req_retry = next_live_websocket_request(&mut ws3).await;
+                assert!(req_retry.get("previous_response_id").is_none());
+                for event in [
+                    serde_json::json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"type": "message", "id": "msg_ok"}
+                    }),
+                    serde_json::json!({
+                        "type": "response.output_text.delta",
+                        "output_index": 0,
+                        "delta": "ok"
+                    }),
+                    serde_json::json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {"type": "message"}
+                    }),
+                    serde_json::json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_recovered",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "ok"}]
+                            }]
+                        }
+                    }),
+                ] {
+                    emit_live_event(&mut ws3, &event).await;
+                }
+            });
+
+            let client = authenticated_live_test_client(format!("http://{addr}/responses"));
+            let c1 = continuation_candidate_for_owner(Some(&owner), &req1, true);
+            let mut turn1 = client
+                .stream_codex_websocket_events_for_owner(
+                    &req1,
+                    &live_test_context(session_id),
+                    Some(&c1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                turn1.recv().await.unwrap().unwrap()["type"],
+                "response.completed"
+            );
+            record_continuation_for_owner(&c1, &req1, Some("resp_stale"), turn1.socket_id(), &[]);
+
+            let c2 = continuation_candidate_for_owner(Some(&owner), &req2, true);
+            let model = req2.model.clone();
+            let response = live_stream_response(
+                client,
+                "message".to_string(),
+                &model,
+                live_test_context(session_id),
+                req2,
+                c2,
+                LiveStreamCompaction {
+                    compact_boundary: false,
+                    attempt: None,
+                },
+                config::CodexTransport::WebSocket,
+                false,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            server.await.unwrap();
+            continuation::clear_continuation_for_owner(Some(&owner));
+            websocket::invalidate_codex_websocket_pool_owner(&owner);
+        }
+
+        // Case 2: establish pooled Turn 1 -> Turn 2 delta -> previous_response_not_found -> internal full-context retry -> ALSO previous_response_not_found -> immediate bailout.
+        {
+            let session_id = "live-full-context-missing-short-circuit";
+            let owner = ConversationIdentity::Main(session_id.to_string());
+            continuation::clear_continuation_for_owner(Some(&owner));
+            websocket::invalidate_codex_websocket_pool_owner(&owner);
+            let req1 = live_test_request("one");
+            let mut req2 = live_test_request("one");
+            req2.input
+                .push(translate::request::ResponsesInputItem::Message {
+                    role: "user".to_string(),
+                    content: vec![translate::request::ResponsesContentPart::InputText {
+                        text: "two".to_string(),
+                    }],
+                });
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+                let _ = next_live_websocket_request(&mut ws1).await;
+                emit_live_event(
+                    &mut ws1,
+                    &serde_json::json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_stale_2",
+                            "status": "completed",
+                            "output": []
+                        }
+                    }),
+                )
+                .await;
+
+                let req_delta = next_live_websocket_request(&mut ws1).await;
+                assert_eq!(req_delta["previous_response_id"], "resp_stale_2");
+                emit_live_event(
+                    &mut ws1,
+                    &serde_json::json!({
+                        "type": "response.failed",
+                        "response": {
+                            "status": "failed",
+                            "error": {
+                                "status": 400,
+                                "code": "previous_response_not_found",
+                                "message": "still missing 1"
+                            }
+                        }
+                    }),
+                )
+                .await;
+
+                let (s2, _) = listener.accept().await.unwrap();
+                let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+                let _ = next_live_websocket_request(&mut ws2).await;
+                emit_live_event(
+                    &mut ws2,
+                    &serde_json::json!({
+                        "type": "response.failed",
+                        "response": {
+                            "status": "failed",
+                            "error": {
+                                "status": 400,
+                                "code": "previous_response_not_found",
+                                "message": "still missing 2"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err(),
+                    "second previous_response_not_found must short-circuit without outer retry"
+                );
+            });
+
+            let client = authenticated_live_test_client(format!("http://{addr}/responses"));
+            let c1 = continuation_candidate_for_owner(Some(&owner), &req1, true);
+            let mut turn1 = client
+                .stream_codex_websocket_events_for_owner(
+                    &req1,
+                    &live_test_context(session_id),
+                    Some(&c1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                turn1.recv().await.unwrap().unwrap()["type"],
+                "response.completed"
+            );
+            record_continuation_for_owner(&c1, &req1, Some("resp_stale_2"), turn1.socket_id(), &[]);
+
+            let c2 = continuation_candidate_for_owner(Some(&owner), &req2, true);
+            let model = req2.model.clone();
+            let response = live_stream_response(
+                client,
+                "message".to_string(),
+                &model,
+                live_test_context(session_id),
+                req2,
+                c2,
+                LiveStreamCompaction {
+                    compact_boundary: false,
+                    attempt: None,
+                },
+                config::CodexTransport::WebSocket,
+                false,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            server.await.unwrap();
+            continuation::clear_continuation_for_owner(Some(&owner));
+            websocket::invalidate_codex_websocket_pool_owner(&owner);
+        }
+    }
+
+    #[test]
+    fn fork_isolated_conversation_identity_isolates_only_main_forks() {
+        let main = Some(ConversationIdentity::Main("sess-1".to_string()));
+        assert_eq!(
+            fork_isolated_conversation_identity(main.clone(), Some("fork:away_summary")),
+            Some(ConversationIdentity::Agent(
+                "sess-1".to_string(),
+                "fork:away_summary".to_string()
+            ))
+        );
+        assert_eq!(
+            fork_isolated_conversation_identity(main, None),
+            Some(ConversationIdentity::Main("sess-1".to_string()))
+        );
+
+        let subagent = Some(ConversationIdentity::Agent(
+            "sess-1".to_string(),
+            "subagent-7".to_string(),
+        ));
+        assert_eq!(
+            fork_isolated_conversation_identity(subagent.clone(), Some("fork:side_question")),
+            subagent
+        );
+        assert_eq!(
+            fork_isolated_conversation_identity(None, Some("fork:rename")),
+            None
+        );
     }
 }

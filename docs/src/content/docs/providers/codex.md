@@ -26,7 +26,7 @@ The proxy owns its tokens and does not read native Codex CLI credentials. It ref
 
 ## Models and fast mode
 
-Use `claude-code-proxy models` as the current catalog. Model access depends on your ChatGPT account. A model rejected by the subscription produces the upstream error verbatim.
+Select GPT-6.2 with `ANTHROPIC_MODEL=gpt-6.2-sol` or `ANTHROPIC_MODEL=gpt-6.2-astra`. Use `claude-code-proxy models` as the current catalog. Model access depends on your ChatGPT account. A model rejected by the subscription produces the upstream error verbatim.
 
 The proxy also reads the Codex CLI's optional `$CODEX_HOME/models_cache.json`
 (default `~/.codex/models_cache.json`) to recognize additional models. Listed
@@ -78,8 +78,9 @@ The gpt-5.6 and gpt-6 families use Responses Lite by default. Lite requires
 `parallel_tool_calls: false`, so function tools run serially. Set
 `codex.fullLane: true` or `CCP_CODEX_FULL_LANE=1` to use the full Responses lane
 for `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-sol`,
-and `gpt-6.1-terra`. This permits parallel calls; the model still decides whether to batch tools, and explicit
-client restrictions on parallel tools remain effective.
+`gpt-6.1-terra`, `gpt-6.2-astra`, and `gpt-6.2-sol`. This permits parallel calls.
+The model decides whether to batch tools and respects explicit client
+restrictions on parallel calls.
 
 This is not a universal lane override: catalog-only models keep the lane
 specified in the local Codex model cache. Luna models stay on Lite.
@@ -116,6 +117,8 @@ WebSocket setup honors `HTTP_PROXY` for `ws://`, `HTTPS_PROXY` for the default `
 `CCP_CODEX_PREVIOUS_RESPONSE_ID=1` enables append-only WebSocket continuation. A valid identity containing only a Claude Code session ID owns the Main continuation for that session. Each valid direct Agent ID owns an independent continuation and reusable WebSocket within the same session. Nested Agents are keyed by their direct child ID; the parent ID is validated but does not become part of the owner key. The proxy sends `previous_response_id` only when the translated request shape and transcript extension are safe, and only on the exact live WebSocket that produced that response.
 
 An absent, malformed, or ambiguous identity does not reject the HTTP request; that request proceeds without continuation or WebSocket reuse. If the originating socket is missing, dead, or has been replaced, the proxy retries once with the full translated input and without the stale response ID. Continuation and connection state is held only in memory and is lost when the proxy restarts.
+
+Claude Code background requests that share the Main session ID, such as prompt suggestions, away summaries, session renames, `/btw` side questions, and memory extraction, are recognized by their final user message and get their own continuation and WebSocket. They can read the session's native compaction history but never replace or invalidate it, so they do not break the Main conversation's continuation.
 
 Detected auto-review classifier subrequests are intentionally stateless even when valid session and Agent headers are present. They neither consume nor publish continuation or WebSocket ownership.
 
