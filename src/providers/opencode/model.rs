@@ -39,6 +39,10 @@ pub const MODELS: &[ModelSpec] = &[
         endpoint: EndpointKind::ChatCompletions,
     },
     ModelSpec {
+        id: "minimax-m4",
+        endpoint: EndpointKind::ChatCompletions,
+    },
+    ModelSpec {
         id: "minimax-m3.1-flash-free",
         endpoint: EndpointKind::ChatCompletions,
     },
@@ -68,6 +72,10 @@ pub const MODELS: &[ModelSpec] = &[
     },
     ModelSpec {
         id: "glm-5.2",
+        endpoint: EndpointKind::ChatCompletions,
+    },
+    ModelSpec {
+        id: "glm-5.4",
         endpoint: EndpointKind::ChatCompletions,
     },
     ModelSpec {
@@ -245,7 +253,7 @@ mod tests {
             .iter()
             .filter(|model| model.endpoint == EndpointKind::Responses)
             .count();
-        assert_eq!(chat, 30);
+        assert_eq!(chat, 32);
         assert_eq!(messages, 10);
         assert_eq!(responses, 6);
     }
@@ -254,6 +262,7 @@ mod tests {
     fn refreshed_models_resolve_and_are_advertised() {
         let advertised = advertised_models();
         for (id, endpoint) in [
+            ("glm-5.4", EndpointKind::ChatCompletions),
             ("glm-5.3-flash", EndpointKind::ChatCompletions),
             ("glm-5.3", EndpointKind::ChatCompletions),
             ("glm-5", EndpointKind::ChatCompletions),
@@ -277,6 +286,7 @@ mod tests {
             ("deepseek-v4.1-flash", EndpointKind::ChatCompletions),
             ("mimo-v2.6-flash", EndpointKind::ChatCompletions),
             ("mimo-v2.6-pro", EndpointKind::ChatCompletions),
+            ("minimax-m4", EndpointKind::ChatCompletions),
             ("minimax-m3.1-flash-free", EndpointKind::ChatCompletions),
             ("longcat-2.5-preview-free", EndpointKind::ChatCompletions),
             ("step-5-preview", EndpointKind::ChatCompletions),
