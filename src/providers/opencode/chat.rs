@@ -350,6 +350,9 @@ fn map_reasoning_effort(req: &MessagesRequest, model: &str) -> anyhow::Result<Op
         return Ok(None);
     };
     let id = model.to_ascii_lowercase();
+    if id == "minimax-m4" {
+        return Ok(Some(effort.into()));
+    }
     if ["glm-5.2", "glm-5-2", "glm-5p2"]
         .iter()
         .any(|needle| id.contains(needle))

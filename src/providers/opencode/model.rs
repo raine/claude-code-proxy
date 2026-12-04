@@ -39,6 +39,10 @@ pub const MODELS: &[ModelSpec] = &[
         endpoint: EndpointKind::ChatCompletions,
     },
     ModelSpec {
+        id: "minimax-m4",
+        endpoint: EndpointKind::ChatCompletions,
+    },
+    ModelSpec {
         id: "minimax-m3.1-flash-free",
         endpoint: EndpointKind::ChatCompletions,
     },
@@ -249,7 +253,7 @@ mod tests {
             .iter()
             .filter(|model| model.endpoint == EndpointKind::Responses)
             .count();
-        assert_eq!(chat, 31);
+        assert_eq!(chat, 32);
         assert_eq!(messages, 10);
         assert_eq!(responses, 6);
     }
@@ -282,6 +286,7 @@ mod tests {
             ("deepseek-v4.1-flash", EndpointKind::ChatCompletions),
             ("mimo-v2.6-flash", EndpointKind::ChatCompletions),
             ("mimo-v2.6-pro", EndpointKind::ChatCompletions),
+            ("minimax-m4", EndpointKind::ChatCompletions),
             ("minimax-m3.1-flash-free", EndpointKind::ChatCompletions),
             ("longcat-2.5-preview-free", EndpointKind::ChatCompletions),
             ("step-5-preview", EndpointKind::ChatCompletions),
