@@ -71,6 +71,10 @@ pub const MODELS: &[ModelSpec] = &[
         endpoint: EndpointKind::ChatCompletions,
     },
     ModelSpec {
+        id: "glm-5.4",
+        endpoint: EndpointKind::ChatCompletions,
+    },
+    ModelSpec {
         id: "glm-5.3-flash",
         endpoint: EndpointKind::ChatCompletions,
     },
@@ -245,7 +249,7 @@ mod tests {
             .iter()
             .filter(|model| model.endpoint == EndpointKind::Responses)
             .count();
-        assert_eq!(chat, 30);
+        assert_eq!(chat, 31);
         assert_eq!(messages, 10);
         assert_eq!(responses, 6);
     }
@@ -254,6 +258,7 @@ mod tests {
     fn refreshed_models_resolve_and_are_advertised() {
         let advertised = advertised_models();
         for (id, endpoint) in [
+            ("glm-5.4", EndpointKind::ChatCompletions),
             ("glm-5.3-flash", EndpointKind::ChatCompletions),
             ("glm-5.3", EndpointKind::ChatCompletions),
             ("glm-5", EndpointKind::ChatCompletions),

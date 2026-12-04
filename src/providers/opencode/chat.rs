@@ -362,7 +362,7 @@ fn map_reasoning_effort(req: &MessagesRequest, model: &str) -> anyhow::Result<Op
             ),
         };
     }
-    if ["glm-5.3", "glm-5-3", "glm-5p3"]
+    if ["glm-5.3", "glm-5-3", "glm-5p3", "glm-5.4"]
         .iter()
         .any(|needle| id.contains(needle))
     {
