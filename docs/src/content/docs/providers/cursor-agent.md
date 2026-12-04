@@ -60,6 +60,8 @@ When the OpenAI routes are enabled, Cursor models work with both `POST /v1/chat/
 
 For tool-bridged requests, the proxy keeps the Cursor conversation of each Claude Code session, model, system prompt and tool set in memory: the conversation ID, the last checkpoint and the agent-store blobs. When the next request extends the transcript that conversation saw, the run sends the checkpoint back with only the new messages, so Cursor's prompt cache reuses the earlier turns instead of writing the whole context again. A changed transcript (an edit, a compaction) or tool list starts a new conversation with the full prompt. Conversations idle for 30 minutes are dropped, and a proxy restart clears them all. Set `CCP_CURSOR_CONTINUATION=off` to send the full transcript on every request.
 
+The main thread and its subagents share one Claude Code session, so each of them keeps its own run open while it waits for a tool result; a request resumes only the run whose tool call it answers. Claude Code background requests (progress summaries, prompt suggestions, away summaries, `/btw` side questions, renames, memory extraction, auto-dream memory consolidation) keep their tools, but they never resume or replace the open run or the stored conversation of the main thread or subagent they fork: each of their turns, including the turns that return tool results, sends the full transcript as its own fresh conversation, unless it answers the fork's own open run.
+
 Each run logs `cursor_turn_usage` with Cursor's own input, output, cache-read and cache-write token counts and whether it continued a conversation.
 
 Metadata can also choose a mode per request:
