@@ -1589,6 +1589,222 @@ async fn interrupted_turn_starts_a_new_conversation() {
     clear_mock_env();
 }
 
+/// Claude Code's background-agent progress summary resends the subagent's
+/// transcript with the same model, system prompt and tools. It runs as its own
+/// fresh conversation and leaves the subagent's stored conversation alone, so
+/// the subagent's next real turn still continues that conversation.
+#[tokio::test]
+async fn progress_summary_leaves_the_stored_conversation_alone() {
+    let _guard = ENV_LOCK.lock().await;
+    let (addr, records) = spawn_conversation_mock("first answer").await;
+    set_mock_env(addr);
+
+    let provider = claude_code_proxy::providers::cursor::CursorProvider::new();
+    collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"}
+        ])),
+        "continue-summary",
+    )
+    .await;
+    let summary = collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch. Do not use tools."}
+        ])),
+        "continue-summary",
+    )
+    .await;
+    let second = collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "second question"}
+        ])),
+        "continue-summary",
+    )
+    .await;
+
+    assert!(summary.contains("Reading the parser"), "{summary}");
+    assert!(second.contains("second answer"), "{second}");
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), 3);
+    assert!(
+        records[1].conversation_state.is_empty(),
+        "the summary runs on its own"
+    );
+    assert_ne!(records[1].conversation_id, records[0].conversation_id);
+    assert!(records[1].prompt.contains("first question"));
+    assert_eq!(records[2].conversation_state, checkpoint_bytes());
+    assert_eq!(records[2].conversation_id, records[0].conversation_id);
+    assert!(records[2].prompt.contains("second question"));
+    assert!(!records[2].prompt.contains("first question"));
+    clear_mock_env();
+}
+
+/// Claude Code's memory extraction fork reads and writes files over several
+/// turns. It keeps the live tool bridge: its native Read comes back as a
+/// `tool_use`, and the request carrying the result resumes the same run. It
+/// starts a fresh conversation and stores none, so the main thread's next turn
+/// still continues the main conversation.
+#[tokio::test]
+async fn memory_extraction_fork_uses_tools_and_leaves_the_stored_conversation_alone() {
+    let _guard = ENV_LOCK.lock().await;
+    let (addr, records) = spawn_conversation_mock("first answer").await;
+    set_mock_env(addr);
+    let main_history = serde_json::json!([
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"}
+    ]);
+    let fork_prompt = serde_json::json!({
+        "role": "user",
+        "content": "You are now acting as the memory extraction subagent. Update durable notes."
+    });
+
+    let provider = claude_code_proxy::providers::cursor::CursorProvider::new();
+    collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"}
+        ])),
+        "continue-memory",
+    )
+    .await;
+    let mut fork_messages = main_history.as_array().unwrap().clone();
+    fork_messages.push(fork_prompt);
+    let fork_first = collect_sse(
+        &provider,
+        conversation_request(serde_json::Value::Array(fork_messages.clone())),
+        "continue-memory",
+    )
+    .await;
+    let tool_use = parse_sse_events(&fork_first)
+        .into_iter()
+        .find_map(|(name, data)| {
+            (name == "content_block_start" && data["content_block"]["type"] == "tool_use")
+                .then(|| data["content_block"].clone())
+        })
+        .unwrap_or_else(|| panic!("the fork's Read reaches Claude Code: {fork_first}"));
+    assert_eq!(tool_use["name"], "Read");
+
+    fork_messages.push(serde_json::json!({"role": "assistant", "content": [tool_use]}));
+    fork_messages.push(serde_json::json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tool_use["id"], "content": "notes"}
+    ]}));
+    let fork_second = collect_sse(
+        &provider,
+        conversation_request(serde_json::Value::Array(fork_messages)),
+        "continue-memory",
+    )
+    .await;
+    let mut next_messages = main_history.as_array().unwrap().clone();
+    next_messages.push(serde_json::json!({"role": "user", "content": "second question"}));
+    let second = collect_sse(
+        &provider,
+        conversation_request(serde_json::Value::Array(next_messages)),
+        "continue-memory",
+    )
+    .await;
+
+    assert!(fork_second.contains("memories saved"), "{fork_second}");
+    assert!(second.contains("second answer"), "{second}");
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), 3, "the tool result resumed the fork's run");
+    assert!(
+        records[1].conversation_state.is_empty(),
+        "the fork starts a fresh conversation"
+    );
+    assert_ne!(records[1].conversation_id, records[0].conversation_id);
+    assert!(records[1].prompt.contains("first question"));
+    assert_eq!(records[2].conversation_state, checkpoint_bytes());
+    assert_eq!(records[2].conversation_id, records[0].conversation_id);
+    assert!(records[2].prompt.contains("second question"));
+    assert!(!records[2].prompt.contains("first question"));
+    clear_mock_env();
+}
+
+/// A fork's tool call through the text channel ends its run, so the request
+/// carrying the result starts a new run. That request ends in a `tool_result`
+/// and shares the main thread's session, model, system prompt and tools; it is
+/// still a fork turn, so it neither continues nor replaces the main thread's
+/// stored conversation.
+#[tokio::test]
+async fn dream_fork_text_tool_result_leaves_the_stored_conversation_alone() {
+    let _guard = ENV_LOCK.lock().await;
+    let (addr, records) = spawn_conversation_mock("first answer").await;
+    set_mock_env(addr);
+    let main_history = serde_json::json!([
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "first answer"}
+    ]);
+
+    let provider = claude_code_proxy::providers::cursor::CursorProvider::new();
+    collect_sse(
+        &provider,
+        conversation_request(serde_json::json!([
+            {"role": "user", "content": "first question"}
+        ])),
+        "continue-dream",
+    )
+    .await;
+    let mut fork_messages = main_history.as_array().unwrap().clone();
+    fork_messages.push(serde_json::json!({
+        "role": "user",
+        "content": "# Dream: Memory Consolidation\n\nSynthesize recent session logs."
+    }));
+    let fork_first = collect_sse(
+        &provider,
+        conversation_request(serde_json::Value::Array(fork_messages.clone())),
+        "continue-dream",
+    )
+    .await;
+    let tool_use = parse_sse_events(&fork_first)
+        .into_iter()
+        .find_map(|(name, data)| {
+            (name == "content_block_start" && data["content_block"]["type"] == "tool_use")
+                .then(|| data["content_block"].clone())
+        })
+        .unwrap_or_else(|| panic!("the fork's Glob reaches Claude Code: {fork_first}"));
+    assert_eq!(tool_use["name"], "Glob");
+
+    fork_messages.push(serde_json::json!({"role": "assistant", "content": [tool_use]}));
+    fork_messages.push(serde_json::json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tool_use["id"], "content": "dream-notes.md"}
+    ]}));
+    let fork_second = collect_sse(
+        &provider,
+        conversation_request(serde_json::Value::Array(fork_messages)),
+        "continue-dream",
+    )
+    .await;
+    let mut next_messages = main_history.as_array().unwrap().clone();
+    next_messages.push(serde_json::json!({"role": "user", "content": "second question"}));
+    let second = collect_sse(
+        &provider,
+        conversation_request(serde_json::Value::Array(next_messages)),
+        "continue-dream",
+    )
+    .await;
+
+    assert!(fork_second.contains("dream done"), "{fork_second}");
+    assert!(second.contains("second answer"), "{second}");
+    let records = records.lock().unwrap().clone();
+    assert_eq!(records.len(), 4);
+    assert!(
+        records[2].conversation_state.is_empty(),
+        "the fork's tool result turn starts a fresh conversation"
+    );
+    assert_ne!(records[2].conversation_id, records[0].conversation_id);
+    assert_eq!(records[3].conversation_state, checkpoint_bytes());
+    assert_eq!(records[3].conversation_id, records[0].conversation_id);
+    assert!(!records[3].prompt.contains("first question"));
+    clear_mock_env();
+}
+
 /// What one mock `Run` received.
 #[derive(Default, Clone, Debug)]
 struct RunRecord {
@@ -1629,7 +1845,10 @@ fn clear_mock_env() {
 ///
 /// The first run stores a blob, replies with `first_reply` and sends a
 /// checkpoint that refers to the blob. Every later run asks for the blob back
-/// before it answers "second answer".
+/// before it answers "second answer". A progress summary run answers at once,
+/// a memory extraction run asks for a native Read and answers "memories saved"
+/// after the exec result, and a dream run calls Glob through the text channel
+/// until its prompt carries the Glob result.
 async fn spawn_conversation_mock(
     first_reply: &'static str,
 ) -> (std::net::SocketAddr, Arc<Mutex<Vec<RunRecord>>>) {
@@ -1669,6 +1888,7 @@ async fn spawn_delayed_conversation_mock(
                     let mut decoder = ConnectFrameDecoder::new();
                     let mut stream = body.into_data_stream();
                     let mut started = false;
+                    let mut reads_memory = false;
                     while let Some(Ok(chunk)) = stream.next().await {
                         let Ok(frames) = decoder.push(&chunk) else {
                             break;
@@ -1691,7 +1911,27 @@ async fn spawn_delayed_conversation_mock(
                                     .unwrap();
                                     records[run].prompt = String::from_utf8(prompt).unwrap();
                                 }
-                                if run == 0 {
+                                let prompt = records.lock().unwrap()[run].prompt.clone();
+                                if prompt.contains("most recent action in 3-5 words") {
+                                    let _ = tx.send(Ok(text_frame("Reading the parser")));
+                                    let _ = tx.send(Ok(usage_frame(25, 4)));
+                                    let _ = tx.send(Ok(encode_connect_frame(b"", 2)));
+                                } else if prompt.contains("# Dream: Memory Consolidation") {
+                                    // The dream fork lists files through the text
+                                    // channel, then answers once it has the list.
+                                    let reply = if prompt.contains("dream-notes.md") {
+                                        "dream done"
+                                    } else {
+                                        r#"<tool_use name="Glob">{"pattern":"*.md"}</tool_use>"#
+                                    };
+                                    let _ = tx.send(Ok(text_frame(reply)));
+                                    let _ = tx.send(Ok(usage_frame(30, 4)));
+                                    let _ = tx.send(Ok(encode_connect_frame(b"", 2)));
+                                } else if prompt.contains("memory extraction subagent") {
+                                    // The memory fork reads a file before it answers.
+                                    reads_memory = true;
+                                    let _ = tx.send(Ok(exec_frame()));
+                                } else if run == 0 {
                                     tokio::time::sleep(delay).await;
                                     let _ = tx.send(Ok(kv_frame(
                                         1,
@@ -1721,6 +1961,13 @@ async fn spawn_delayed_conversation_mock(
                             else {
                                 continue;
                             };
+                            if reads_memory && message.exec_client_message.is_some() {
+                                reads_memory = false;
+                                let _ = tx.send(Ok(text_frame("memories saved")));
+                                let _ = tx.send(Ok(usage_frame(35, 3)));
+                                let _ = tx.send(Ok(encode_connect_frame(b"", 2)));
+                                continue;
+                            }
                             if let Some(KvClientMessage {
                                 message: Some(kv_client_message::Message::GetBlobResult(result)),
                                 ..
