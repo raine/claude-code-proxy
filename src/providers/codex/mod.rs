@@ -2786,6 +2786,11 @@ mod tests {
                 Some(ServiceTier::Priority),
             ),
             (
+                "gpt-6.2-astra-ultrafast",
+                "gpt-6.2-astra",
+                Some(ServiceTier::Ultrafast),
+            ),
+            (
                 "gpt-6.2-sol-fast",
                 "gpt-6.2-sol",
                 Some(ServiceTier::Priority),
@@ -3001,6 +3006,7 @@ mod tests {
         assert!(models.contains(&"gpt-5.4-mini".to_string()));
         assert!(models.contains(&"gpt-6-astra-fast".to_string()));
         assert!(models.contains(&"gpt-6-astra-ultrafast".to_string()));
+        assert!(models.contains(&"gpt-6.2-astra-ultrafast".to_string()));
         assert!(!models.contains(&"gpt-6-sol-ultrafast".to_string()));
     }
 
