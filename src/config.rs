@@ -41,6 +41,8 @@ struct FileConfig {
     pub alias_provider: Option<String>,
     #[serde(rename = "autoReviewModel")]
     pub auto_review_model: Option<String>,
+    #[serde(rename = "autoReviewEffort")]
+    pub auto_review_effort: Option<serde_json::Value>,
     pub log: Option<FileLog>,
     pub kimi: Option<KimiConfig>,
     pub codex: Option<CodexConfig>,
@@ -59,10 +61,14 @@ struct CodexConfig {
     pub user_agent: Option<String>,
     #[serde(rename = "previousResponseId")]
     pub previous_response_id: Option<bool>,
+    #[serde(rename = "requestCompression")]
+    pub request_compression: Option<bool>,
     #[serde(rename = "serverCompaction")]
     pub server_compaction: Option<bool>,
     #[serde(rename = "responsesApi")]
     pub responses_api: Option<bool>,
+    #[serde(rename = "fullLane")]
+    pub full_lane: Option<bool>,
     #[serde(rename = "imagesApi")]
     pub images_api: Option<bool>,
     #[serde(rename = "imagesBaseUrl")]
@@ -265,6 +271,9 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
     if env.contains_key("CCP_CODEX_RESPONSES_API") {
         out.push("codex.responsesApi (env)".to_string());
     }
+    if env.contains_key("CCP_CODEX_FULL_LANE") {
+        out.push("codex.fullLane (env)".to_string());
+    }
     if env.contains_key("CCP_CODEX_IMAGES_API") {
         out.push("codex.imagesApi (env)".to_string());
     }
@@ -285,6 +294,9 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
     }
     if env.contains_key("CCP_CURSOR_CLIENT_VERSION") {
         out.push("cursor.clientVersion (env)".to_string());
+    }
+    if env.contains_key("CCP_CURSOR_CONTINUATION") {
+        out.push("cursor.continuation (env)".to_string());
     }
     if env.contains_key("CCP_KIMI_USER_AGENT") {
         out.push("kimi.userAgent (env)".to_string());
@@ -312,11 +324,20 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
     if env.contains_key("CCP_CODEX_SERVER_COMPACTION") {
         out.push("CCP_CODEX_SERVER_COMPACTION (env)".to_string());
     }
+    if env.contains_key("CCP_CODEX_REQUEST_COMPRESSION") {
+        out.push("CCP_CODEX_REQUEST_COMPRESSION (env)".to_string());
+    }
     if env
         .get("CCP_AUTO_REVIEW_MODEL")
         .is_some_and(|raw| !raw.is_empty())
     {
         out.push("CCP_AUTO_REVIEW_MODEL (env)".to_string());
+    }
+    if env
+        .get("CCP_AUTO_REVIEW_EFFORT")
+        .is_some_and(|raw| valid_auto_review_effort(raw))
+    {
+        out.push("CCP_AUTO_REVIEW_EFFORT (env)".to_string());
     }
     if let Some(file_cfg) = file {
         if let Some(bind_address) = file_cfg.bind_address {
@@ -333,6 +354,14 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
             .is_some_and(|model| !model.is_empty())
         {
             out.push("autoReviewModel (config)".to_string());
+        }
+        if file_cfg
+            .auto_review_effort
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(valid_auto_review_effort)
+        {
+            out.push("autoReviewEffort (config)".to_string());
         }
         if let Some(log) = file_cfg.log {
             if let Some(v) = log.verbose {
@@ -360,8 +389,14 @@ pub fn config_override_summary_lines(cfg: &LoadedConfig) -> Vec<String> {
             if let Some(enabled) = codex.server_compaction {
                 out.push(format!("codex.serverCompaction: {enabled}"));
             }
+            if let Some(enabled) = codex.request_compression {
+                out.push(format!("codex.requestCompression: {enabled}"));
+            }
             if codex.responses_api == Some(true) {
                 out.push("codex.responsesApi: true".to_string());
+            }
+            if codex.full_lane == Some(true) {
+                out.push("codex.fullLane: true".to_string());
             }
             if codex.images_api == Some(true) {
                 out.push("codex.imagesApi: true".to_string());
@@ -701,6 +736,25 @@ pub fn codex_previous_response_id() -> bool {
     false
 }
 
+pub fn codex_request_compression() -> bool {
+    let env: HashMap<_, _> = std::env::vars().collect();
+    if let Some(raw) = env.get("CCP_CODEX_REQUEST_COMPRESSION") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => return true,
+            "0" | "false" | "no" | "off" => return false,
+            _ => {}
+        }
+    }
+    let config_dir = paths::config_dir();
+    if let Some(file) = read_file_config(&config_dir)
+        && let Some(codex) = file.codex
+        && let Some(enabled) = codex.request_compression
+    {
+        return enabled;
+    }
+    false
+}
+
 pub fn codex_server_compaction() -> bool {
     let env: HashMap<_, _> = std::env::vars().collect();
     if let Some(raw) = env.get("CCP_CODEX_SERVER_COMPACTION") {
@@ -729,6 +783,21 @@ pub fn codex_responses_api() -> bool {
     if let Some(file) = read_file_config(&config_dir)
         && let Some(codex) = file.codex
         && let Some(enabled) = codex.responses_api
+    {
+        return enabled;
+    }
+    false
+}
+
+pub fn codex_full_lane() -> bool {
+    let env: HashMap<_, _> = std::env::vars().collect();
+    if let Some(raw) = env.get("CCP_CODEX_FULL_LANE") {
+        return matches!(raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+    }
+    let config_dir = paths::config_dir();
+    if let Some(file) = read_file_config(&config_dir)
+        && let Some(codex) = file.codex
+        && let Some(enabled) = codex.full_lane
     {
         return enabled;
     }
@@ -853,6 +922,23 @@ pub fn auto_review_model() -> Option<String> {
         .filter(|model| !model.is_empty())
 }
 
+pub fn auto_review_effort() -> Option<String> {
+    std::env::var("CCP_AUTO_REVIEW_EFFORT")
+        .ok()
+        .filter(|raw| valid_auto_review_effort(raw))
+        .or_else(|| {
+            let value = read_file_config(&paths::config_dir())?.auto_review_effort?;
+            value
+                .as_str()
+                .filter(|raw| valid_auto_review_effort(raw))
+                .map(str::to_owned)
+        })
+}
+
+fn valid_auto_review_effort(effort: &str) -> bool {
+    matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
+}
+
 // ---------------------------------------------------------------------------
 // Codex transport config
 // ---------------------------------------------------------------------------
@@ -897,7 +983,10 @@ pub fn codex_transport() -> CodexTransport {
     {
         return transport;
     }
-    CodexTransport::WebSocket
+    if codex_request_compression() {
+        return CodexTransport::Http;
+    }
+    CodexTransport::Auto
 }
 
 /// How long an HTTP-transport request waits for the Codex response headers.
@@ -988,6 +1077,19 @@ fn detect_cursor_agent_version() -> Option<String> {
     })
 }
 
+/// Whether a Cursor run continues the stored conversation of its Claude Code
+/// session instead of resending the whole transcript. On unless
+/// `CCP_CURSOR_CONTINUATION` turns it off.
+pub fn cursor_continuation() -> bool {
+    match std::env::var("CCP_CURSOR_CONTINUATION") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
 pub fn cursor_agent_bundle() -> Option<String> {
     let env: HashMap<_, _> = std::env::vars().collect();
     if let Some(raw) = env.get("CCP_CURSOR_AGENT_BUNDLE") {
@@ -1025,13 +1127,16 @@ mod tests {
             EnvGuard::unset("CCP_LOG_VERBOSE"),
             EnvGuard::unset("CCP_LOG_STDERR"),
             EnvGuard::unset("CCP_CODEX_REASONING_SUMMARY"),
+            EnvGuard::unset("CCP_CODEX_REQUEST_COMPRESSION"),
             EnvGuard::unset("CCP_CODEX_SERVER_COMPACTION"),
             EnvGuard::unset("CCP_CODEX_RESPONSES_API"),
+            EnvGuard::unset("CCP_CODEX_FULL_LANE"),
             EnvGuard::unset("CCP_CODEX_IMAGES_API"),
             EnvGuard::unset("CCP_CODEX_IMAGES_BASE_URL"),
             EnvGuard::unset("CCP_CODEX_TRANSCRIPTIONS_API"),
             EnvGuard::unset("CCP_CODEX_HEADER_TIMEOUT_MS"),
             EnvGuard::unset("CCP_AUTO_REVIEW_MODEL"),
+            EnvGuard::unset("CCP_AUTO_REVIEW_EFFORT"),
             EnvGuard::unset("CCP_GROK_CLIENT_VERSION"),
         ];
         guards.push(EnvGuard::set("CCP_CONFIG_DIR", config.path()));
@@ -1164,12 +1269,11 @@ mod tests {
     }
 
     #[test]
-    fn codex_transport_defaults_to_websocket() {
+    fn codex_transport_defaults_to_auto() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = tempfile::TempDir::new().unwrap();
         let _env = isolated_env(&config);
-        let result = codex_transport();
-        assert_eq!(result, CodexTransport::WebSocket);
+        assert_eq!(codex_transport(), CodexTransport::Auto);
     }
 
     #[test]
@@ -1177,9 +1281,7 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = tempfile::TempDir::new().unwrap();
         let _env = isolated_env(&config);
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "auto");
-        }
+        let _transport = EnvGuard::set("CCP_CODEX_TRANSPORT", "auto");
         assert_eq!(codex_transport(), CodexTransport::Auto);
     }
 
@@ -1188,32 +1290,72 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = tempfile::TempDir::new().unwrap();
         let _env = isolated_env(&config);
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "websocket");
-        }
+        let _transport = EnvGuard::set("CCP_CODEX_TRANSPORT", "websocket");
         assert_eq!(codex_transport(), CodexTransport::WebSocket);
     }
 
     #[test]
-    fn codex_transport_invalid_env_falls_back_to_websocket() {
+    fn codex_transport_invalid_env_falls_back_to_auto() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = tempfile::TempDir::new().unwrap();
         let _env = isolated_env(&config);
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "invalid");
-        }
-        assert_eq!(codex_transport(), CodexTransport::WebSocket);
+        let _transport = EnvGuard::set("CCP_CODEX_TRANSPORT", "invalid");
+        assert_eq!(codex_transport(), CodexTransport::Auto);
     }
 
     #[test]
-    fn codex_transport_empty_env_falls_back_to_websocket() {
+    fn codex_transport_empty_env_falls_back_to_auto() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = tempfile::TempDir::new().unwrap();
         let _env = isolated_env(&config);
-        unsafe {
-            std::env::set_var("CCP_CODEX_TRANSPORT", "");
+        let _transport = EnvGuard::set("CCP_CODEX_TRANSPORT", "");
+        assert_eq!(codex_transport(), CodexTransport::Auto);
+    }
+
+    #[test]
+    fn codex_transport_file_and_env_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _env = isolated_env(&config);
+        for (file_value, expected) in [
+            ("http", CodexTransport::Http),
+            ("websocket", CodexTransport::WebSocket),
+            ("auto", CodexTransport::Auto),
+        ] {
+            std::fs::write(
+                config.path().join("config.json"),
+                serde_json::json!({"codex": {"transport": file_value}}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(codex_transport(), expected);
+            for env_value in ["", "invalid"] {
+                let _transport = EnvGuard::set("CCP_CODEX_TRANSPORT", env_value);
+                assert_eq!(codex_transport(), expected);
+            }
+            for (env_value, expected) in [
+                ("http", CodexTransport::Http),
+                ("websocket", CodexTransport::WebSocket),
+                ("auto", CodexTransport::Auto),
+            ] {
+                let _transport = EnvGuard::set("CCP_CODEX_TRANSPORT", env_value);
+                assert_eq!(codex_transport(), expected);
+            }
         }
-        assert_eq!(codex_transport(), CodexTransport::WebSocket);
+    }
+
+    #[test]
+    fn codex_transport_invalid_or_empty_file_falls_back_to_auto() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _env = isolated_env(&config);
+        for value in ["", "invalid"] {
+            std::fs::write(
+                config.path().join("config.json"),
+                serde_json::json!({"codex": {"transport": value}}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(codex_transport(), CodexTransport::Auto);
+        }
     }
 
     #[test]
@@ -1315,6 +1457,38 @@ mod tests {
         assert!(codex_responses_api());
         let _responses_env = EnvGuard::set("CCP_CODEX_RESPONSES_API", "false");
         assert!(!codex_responses_api());
+    }
+
+    #[test]
+    fn codex_full_lane_defaults_off_reads_config_and_env_takes_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _env = isolated_env(&config);
+        assert!(!codex_full_lane());
+
+        std::fs::write(
+            config.path().join("config.json"),
+            r#"{"codex":{"fullLane":true}}"#,
+        )
+        .unwrap();
+        assert!(codex_full_lane());
+        let _full_lane_env = EnvGuard::set("CCP_CODEX_FULL_LANE", "false");
+        assert!(!codex_full_lane());
+    }
+
+    #[test]
+    fn codex_full_lane_accepts_boolean_env_values() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _env = isolated_env(&config);
+        for value in ["1", "true", "TRUE", "yes"] {
+            let _flag = EnvGuard::set("CCP_CODEX_FULL_LANE", value);
+            assert!(codex_full_lane(), "{value}");
+        }
+        for value in ["0", "false", "no", "invalid", ""] {
+            let _flag = EnvGuard::set("CCP_CODEX_FULL_LANE", value);
+            assert!(!codex_full_lane(), "{value}");
+        }
     }
 
     #[test]
@@ -1430,6 +1604,30 @@ mod tests {
     }
 
     #[test]
+    fn auto_review_effort_reads_top_level_config_and_env_takes_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _env = isolated_env(&config);
+        let path = config.path().join("config.json");
+        assert_eq!(auto_review_effort(), None);
+
+        std::fs::write(&path, r#"{"autoReviewEffort":"medium"}"#).unwrap();
+        assert_eq!(auto_review_effort().as_deref(), Some("medium"));
+        for (raw, expected) in [("high", "high"), ("", "medium"), ("off", "medium")] {
+            let _effort_env = EnvGuard::set("CCP_AUTO_REVIEW_EFFORT", raw);
+            assert_eq!(auto_review_effort().as_deref(), Some(expected));
+        }
+
+        std::fs::write(
+            &path,
+            r#"{"autoReviewEffort":42,"autoReviewModel":"grok-4.5"}"#,
+        )
+        .unwrap();
+        assert_eq!(auto_review_effort(), None);
+        assert_eq!(auto_review_model().as_deref(), Some("grok-4.5"));
+    }
+
+    #[test]
     fn codex_server_compaction_defaults_and_overrides() {
         let _guard = ENV_LOCK.lock().unwrap();
         let config = tempfile::TempDir::new().unwrap();
@@ -1448,5 +1646,32 @@ mod tests {
         assert!(codex_server_compaction());
         let _disabled_env = EnvGuard::set("CCP_CODEX_SERVER_COMPACTION", "false");
         assert!(!codex_server_compaction());
+    }
+
+    #[test]
+    fn codex_request_compression_defaults_and_overrides() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let config = tempfile::TempDir::new().unwrap();
+        let _env = isolated_env(&config);
+
+        assert!(!codex_request_compression());
+        {
+            let _enabled_env = EnvGuard::set("CCP_CODEX_REQUEST_COMPRESSION", "on");
+            assert!(codex_request_compression());
+        }
+        std::fs::write(
+            config.path().join("config.json"),
+            r#"{"codex":{"requestCompression":true}}"#,
+        )
+        .unwrap();
+        assert!(codex_request_compression());
+        assert_eq!(codex_transport(), CodexTransport::Http);
+        {
+            let _transport_env = EnvGuard::set("CCP_CODEX_TRANSPORT", "auto");
+            assert_eq!(codex_transport(), CodexTransport::Auto);
+        }
+        let _disabled_env = EnvGuard::set("CCP_CODEX_REQUEST_COMPRESSION", "false");
+        assert!(!codex_request_compression());
+        assert_eq!(codex_transport(), CodexTransport::Auto);
     }
 }

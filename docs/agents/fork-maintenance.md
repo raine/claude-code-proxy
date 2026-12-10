@@ -16,6 +16,7 @@ This repo is a fork of `raine/claude-code-proxy` (remote `upstream`). The fork a
 | --- | --- | --- |
 | Fable aliases route to `gpt-6-astra` | `resolve_model_alias` in `src/providers/codex/translate/model_allowlist.rs`, `is_fable_alias` in `src/registry.rs` | Upstream maps `fable` and `claude-fable-5` to `gpt-6-sol`. Keep the fork mapping. |
 | `gpt-6-astra` uses the full Responses API | `uses_responses_lite` in `model_allowlist.rs` | Do not add `gpt-6-astra` to the lite list. Add new upstream Sol or Luna models to the list. |
+| GPT-6.2 models are explicit opt-in only | `MODEL_ALIASES` and `resolve_model_alias` in `model_allowlist.rs` | Do not point an alias or default at `gpt-6.2-*`. The user prefers 6.1. `gpt-6.2-astra` follows upstream on the Lite lane. |
 | Kiro is a real provider | `src/providers/kiro/`, `KIRO_PREFIX` and `is_kiro_model` in `src/registry.rs`, `AliasProvider::Kiro` in `src/config.rs`, `is_alias_routable_provider` in `src/session.rs`, `Commands::Kiro` and `print_models` in `src/main.rs` | Keep every Kiro line when upstream edits a neighbouring line. |
 | The `kiro:` prefix forces Kiro routing | `is_kiro_model` in `src/registry.rs` | A bare model id still follows alias routing. |
 

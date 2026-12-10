@@ -2,7 +2,9 @@ use crate::{
     anthropic::{json_error, schema::MessagesRequest},
     config::AliasProvider,
     provider::{CliHandlers, Provider, RequestContext},
-    providers::codex::translate::model_allowlist::tier_model_variants,
+    providers::codex::translate::model_allowlist::{
+        ALLOWED_MODELS, listed_catalog_models, tier_model_variants,
+    },
 };
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -42,29 +44,13 @@ const CURSOR_LEGACY_MODELS: &[&str] = &[
     "composer-2.5-fast",
 ];
 
-pub(crate) const CODEX_MODELS: &[&str] = &[
-    "gpt-5.2",
-    "gpt-5.3-codex",
-    "gpt-5.3-codex-spark",
-    "gpt-5.4",
-    "gpt-5.4-mini",
-    "gpt-5.5",
-    "gpt-5.6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-6-astra",
-    "gpt-6-luna",
-    "gpt-6-sol",
-    "gpt-6.1-sol",
-    "gpt-6.1-terra",
-];
-
 pub(crate) const KIMI_MODELS: &[&str] = &["kimi-for-coding", "kimi-k2.6", "kimi-k3", "k2.6", "k3"];
 pub(crate) const GROK_MODELS: &[&str] =
     &["grok-composer-2.5-fast", "grok-4.5", "grok-4.6", "grok-4.7"];
 
 pub struct Registry {
     alias_provider: AliasProvider,
+    dynamic_codex: bool,
     models: BTreeMap<String, Vec<String>>,
     handlers: BTreeMap<String, Arc<dyn Provider>>,
 }
@@ -113,6 +99,7 @@ impl Registry {
 
         Self {
             alias_provider,
+            dynamic_codex: true,
             models,
             handlers,
         }
@@ -135,6 +122,7 @@ impl Registry {
         }
         Self {
             alias_provider,
+            dynamic_codex: false,
             models,
             handlers,
         }
@@ -151,7 +139,11 @@ impl Registry {
     }
 
     pub fn supported_models_for(&self, provider: &str) -> Vec<String> {
-        let mut models = self.models.get(provider).cloned().unwrap_or_default();
+        let mut models = if self.dynamic_codex && provider == "codex" {
+            expand_codex_models()
+        } else {
+            self.models.get(provider).cloned().unwrap_or_default()
+        };
         if provider == self.alias_provider.as_str() {
             for alias in ANTHROPIC_STYLE_ALIASES {
                 if !models.iter().any(|value| value == alias) {
@@ -199,9 +191,20 @@ impl Registry {
         }
 
         for (name, models) in &self.models {
-            if models.iter().any(|candidate| candidate == &normalized) {
+            if !(self.dynamic_codex && name == "codex")
+                && models.iter().any(|candidate| candidate == &normalized)
+            {
                 return self.handlers.get(name).cloned();
             }
+        }
+
+        // Hidden catalog models are accepted explicitly without being advertised.
+        if self.dynamic_codex
+            && crate::providers::codex::translate::model_allowlist::is_valid_model_for_codex(
+                &normalized,
+            )
+        {
+            return self.handlers.get("codex").cloned();
         }
 
         None
@@ -359,14 +362,21 @@ const CURSOR_CLI: PlaceholderCli = PlaceholderCli { provider: "cursor" };
 const GROK_CLI: PlaceholderCli = PlaceholderCli { provider: "grok" };
 const KIRO_CLI: PlaceholderCli = PlaceholderCli { provider: "kiro" };
 
-fn expand_codex_models() -> Vec<String> {
+pub(crate) fn expand_codex_models() -> Vec<String> {
     let mut set = HashSet::new();
     let mut out = Vec::new();
-    for model in CODEX_MODELS {
-        if set.insert((*model).to_string()) {
-            out.push((*model).to_string());
+    // Baseline ∪ models the Codex CLI advertises in its own model cache, so a
+    // model OpenAI ships to Codex routes here before a proxy release lists it.
+    let catalog = listed_catalog_models();
+    for model in ALLOWED_MODELS
+        .iter()
+        .map(|model| (*model).to_string())
+        .chain(catalog)
+    {
+        if set.insert(model.clone()) {
+            out.push(model.clone());
         }
-        for variant in tier_model_variants(model) {
+        for variant in tier_model_variants(&model) {
             if set.insert(variant.clone()) {
                 out.push(variant);
             }
@@ -491,6 +501,7 @@ mod tests {
             .provider_for_model("kiro:not-a-real-model", None)
             .expect("kiro provider");
         let body = MessagesRequest {
+            bypass_provider_effort_override: false,
             model: Some("kiro:not-a-real-model".to_string()),
             max_tokens: Some(16),
             messages: Vec::new(),
@@ -583,6 +594,10 @@ mod tests {
             "gpt-6.1-sol-fast",
             "gpt-6.1-terra",
             "gpt-6.1-terra-fast",
+            "gpt-6.2-astra",
+            "gpt-6.2-astra-fast",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol-fast",
         ] {
             assert_eq!(
                 registry.provider_for_model(model, None).unwrap().name(),
@@ -616,9 +631,11 @@ mod tests {
             "kimi"
         );
         for (model, owner) in [
+            ("gpt-6-luna", "codex"),
             ("gpt-5.6-luna", "codex"),
             ("grok-4.5", "grok"),
             ("grok-4.6", "grok"),
+            ("grok-4.7", "grok"),
             ("kimi-k3", "kimi"),
         ] {
             assert_eq!(

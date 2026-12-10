@@ -532,6 +532,7 @@ mod tests {
 
     fn req(messages: Vec<Message>) -> MessagesRequest {
         MessagesRequest {
+            bypass_provider_effort_override: false,
             model: None,
             max_tokens: None,
             messages,

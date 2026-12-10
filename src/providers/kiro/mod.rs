@@ -636,6 +636,7 @@ mod tests {
 
     fn request(model: &str, stream: bool) -> MessagesRequest {
         MessagesRequest {
+            bypass_provider_effort_override: false,
             model: Some(model.to_string()),
             max_tokens: Some(1024),
             messages: vec![Message {

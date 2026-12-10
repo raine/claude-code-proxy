@@ -22,6 +22,81 @@ description: Release notes for claude-code-proxy.
 - Kiro serves Claude Opus 5.5 and Opus 5. With `aliasProvider` set to `kiro`,
   the `claude-opus-5-5` and `claude-opus-5` aliases resolve to those models.
   Kiro model discovery now works for IAM Identity Center subscriptions.
+- This fork includes upstream v0.1.48 through v0.1.51. GPT-6.2 Astra and Sol
+  are available by explicit model ID only; no alias or default routes to them.
+  `gpt-6-astra` stays on the full Responses API.
+
+## v0.1.51 (2026-12-04)
+
+- Cursor subagents and Claude Code background requests, such as progress
+  summaries, prompt suggestions and memory extraction, no longer evict each
+  other's open runs or replace the main thread's stored conversation, so they
+  keep continuing their conversations instead of writing the full context to
+  the prompt cache again.
+  ([#221](https://github.com/raine/claude-code-proxy/pull/221))
+- OpenCode Go users can select `glm-5.4` and `minimax-m4`. GLM 5.3 models now
+  accept `low` reasoning effort.
+  ([#222](https://github.com/raine/claude-code-proxy/pull/222))
+
+## v0.1.50 (2026-11-28)
+
+- Cursor conversations now continue across Claude Code turns, so Cursor's
+  prompt cache reuses earlier turns instead of writing the whole context again
+  on every request. Set `CCP_CURSOR_CONTINUATION=off` to send the full
+  transcript each time.
+  ([#219](https://github.com/raine/claude-code-proxy/pull/219))
+- Claude Code background requests on Codex, such as prompt suggestions, `/btw`
+  side questions, away summaries and session renames, no longer take over the
+  main conversation, so the next turn keeps its continuation instead of
+  resending the full history or failing.
+  ([#216](https://github.com/raine/claude-code-proxy/pull/216))
+- Codex turns that end without output after a tool call no longer stall for
+  minutes and fail with a 503 when Claude Code adds token-usage reminders after
+  the tool result.
+  ([#218](https://github.com/raine/claude-code-proxy/pull/218))
+
+## v0.1.49 (2026-11-21)
+
+- Codex users can select `gpt-6.2-astra` and `gpt-6.2-sol`, including their
+  `-fast` variants, without a local model catalog.
+  ([#215](https://github.com/raine/claude-code-proxy/pull/215))
+- Codex compaction now works when a Claude Code hook or output style adds a
+  system message after the user's compaction instruction.
+  ([#204](https://github.com/raine/claude-code-proxy/issues/204),
+  [#205](https://github.com/raine/claude-code-proxy/pull/205))
+- Set `CCP_AUTO_REVIEW_EFFORT` or `autoReviewEffort` to change the Auto Mode
+  classifier's reasoning effort without changing ordinary requests.
+  ([#212](https://github.com/raine/claude-code-proxy/pull/212))
+- Set `CCP_CODEX_REQUEST_COMPRESSION=1` to gzip outgoing Codex HTTP requests.
+  Enabling compression selects HTTP unless you explicitly choose a transport.
+  ([#202](https://github.com/raine/claude-code-proxy/pull/202))
+
+## v0.1.48 (2026-11-01)
+
+- Codex users can select GPT-6.1 Terra with `gpt-6.1-terra` or its
+  `gpt-6.1-terra-fast` priority-tier variant.
+  ([#197](https://github.com/raine/claude-code-proxy/pull/197))
+- New API-supported models in the local Codex CLI catalog are recognized
+  without waiting for a proxy release; account access is still required.
+  ([#130](https://github.com/raine/claude-code-proxy/pull/130))
+- Codex users can enable parallel tool calls on supported Sol, Terra, and Astra
+  models with `CCP_CODEX_FULL_LANE=1`; the default remains unchanged.
+  ([#36](https://github.com/raine/claude-code-proxy/issues/36),
+  [#77](https://github.com/raine/claude-code-proxy/pull/77))
+- Codex now falls back to HTTP automatically when eligible WebSocket setup
+  failures occur before a request is sent, unless a transport is explicitly set.
+  ([#172](https://github.com/raine/claude-code-proxy/issues/172),
+  [#173](https://github.com/raine/claude-code-proxy/pull/173))
+- Codex turns that finish without text after all tool calls succeed can end
+  normally after one retry, instead of repeatedly retrying and failing.
+  ([#122](https://github.com/raine/claude-code-proxy/pull/122))
+- Codex usage reports include reasoning-token counts and subscription quota
+  usage when supplied by the upstream service.
+  ([#149](https://github.com/raine/claude-code-proxy/pull/149))
+- OpenCode Go accepts its expanded model catalog, including DeepSeek V4.1 Flash,
+  MiMo V2.6, GPT-6 Luna, Grok 4.7, and Claude Haiku 5.5. Use the `opencode-go/`
+  prefix to select models shared with other providers.
+  ([#188](https://github.com/raine/claude-code-proxy/pull/188))
 
 ## v0.1.47 (2026-10-25)
 

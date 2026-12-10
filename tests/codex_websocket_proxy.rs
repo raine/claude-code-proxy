@@ -15,6 +15,8 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use tower::util::ServiceExt;
 
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct EnvGuard {
     key: &'static str,
     previous: Option<std::ffi::OsString>,
@@ -221,6 +223,172 @@ async fn read_http_head(stream: &mut TcpStream) -> String {
     String::from_utf8(request).unwrap()
 }
 
+async fn spawn_transport_origin(
+    close_after_send: bool,
+    stream_response: bool,
+) -> (
+    String,
+    Arc<Mutex<Vec<String>>>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let task_captured = captured.clone();
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => accepted,
+            };
+            let (mut stream, _) = accepted.unwrap();
+            let mut method = [0_u8; 1];
+            assert_eq!(stream.peek(&mut method).await.unwrap(), 1);
+            if method[0] == b'G' && close_after_send {
+                let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let request = websocket.next().await.unwrap().unwrap();
+                let Message::Text(request) = request else {
+                    panic!("expected response.create text frame");
+                };
+                let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(request["type"], "response.create");
+                task_captured.lock().unwrap().push("response.create".into());
+                if stream_response {
+                    for event in [
+                        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_inflight"}}"#,
+                        r#"{"type":"response.output_text.delta","output_index":0,"delta":"partial output"}"#,
+                    ] {
+                        websocket
+                            .send(Message::Text(event.to_string()))
+                            .await
+                            .unwrap();
+                    }
+                }
+                websocket.close(None).await.unwrap();
+            } else {
+                let request = read_http_head(&mut stream).await;
+                let (head, received_body) = request.split_once("\r\n\r\n").unwrap();
+                let target = head.lines().next().unwrap().to_string();
+                if target.starts_with("POST ") {
+                    let content_length: usize = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .unwrap()
+                        .1
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    let mut remaining = vec![0; content_length - received_body.len()];
+                    stream.read_exact(&mut remaining).await.unwrap();
+                    let body = concat!(
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_transport\"}}\n\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"transport fallback ok\"}\n\n",
+                        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_transport\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+                    );
+                    stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len(),
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(target.starts_with("GET "));
+                    assert!(
+                        head.lines()
+                            .any(|line| line.eq_ignore_ascii_case("upgrade: websocket"))
+                    );
+                    stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+                task_captured.lock().unwrap().push(target);
+            }
+        }
+    });
+    (format!("http://{addr}/responses"), captured, stop_tx, task)
+}
+
+async fn check_transport_policy(
+    config_dir: &Path,
+    transport: Option<&str>,
+    close_after_send: bool,
+    stream: bool,
+) {
+    clear_codex_websocket_pool_for_tests();
+    let (origin_url, captured, stop, task) = spawn_transport_origin(close_after_send, stream).await;
+    let result = {
+        let _retry_delay = ZeroRetryDelayGuard::new();
+        let mut guards = clear_proxy_environment();
+        guards.extend(configure_codex(config_dir, &origin_url));
+        guards.push(match transport {
+            Some(value) => EnvGuard::set("CCP_CODEX_TRANSPORT", value),
+            None => EnvGuard::unset("CCP_CODEX_TRANSPORT"),
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            call_messages_with_stream("transport-policy", stream),
+        )
+        .await
+    };
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, body) = result.expect("loopback transport request must finish");
+    let captured = captured.lock().unwrap();
+    let posts = captured
+        .iter()
+        .filter(|request| request.starts_with("POST "))
+        .count();
+    if close_after_send {
+        if stream {
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("partial output"));
+            assert!(body.contains("event: error"));
+        } else {
+            assert!(!status.is_success());
+        }
+        assert!(captured.iter().any(|request| request == "response.create"));
+        assert_eq!(posts, 0, "an in-flight request must not replay over HTTP");
+    } else if transport == Some("websocket") {
+        assert!(!status.is_success());
+        assert_eq!(posts, 0, "explicit WebSocket must stay strict");
+        assert_eq!(
+            captured.as_slice(),
+            ["GET /responses HTTP/1.1", "GET /responses HTTP/1.1"]
+        );
+    } else {
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "transport {transport:?} must use HTTP after an upstream handshake 403: {body}"
+        );
+        assert!(body.contains("transport fallback ok"));
+        assert_eq!(posts, 1);
+        let expected = if transport == Some("http") {
+            vec!["POST /responses HTTP/1.1"]
+        } else {
+            vec![
+                "GET /responses HTTP/1.1",
+                "GET /responses HTTP/1.1",
+                "POST /responses HTTP/1.1",
+            ]
+        };
+        assert_eq!(*captured, expected);
+    }
+    clear_codex_websocket_pool_for_tests();
+}
+
 async fn spawn_rejecting_proxy(
     response: &'static [u8],
 ) -> (
@@ -267,6 +435,7 @@ async fn spawn_rejecting_proxy(
 
 #[tokio::test]
 async fn codex_websocket_inherits_environment_proxy_configuration() {
+    let _env_lock = ENV_LOCK.lock().await;
     let config_dir = TempDir::new().unwrap();
     write_codex_auth(config_dir.path());
 
@@ -474,5 +643,297 @@ async fn codex_websocket_inherits_environment_proxy_configuration() {
             .is_err()
     );
 
+    clear_codex_websocket_pool_for_tests();
+}
+
+#[tokio::test]
+async fn codex_default_transport_falls_back_before_send_but_not_in_flight() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let config_dir = TempDir::new().unwrap();
+    write_codex_auth(config_dir.path());
+
+    for stream in [false, true] {
+        check_transport_policy(config_dir.path(), None, false, stream).await;
+        check_transport_policy(config_dir.path(), None, true, stream).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_explicit_transport_preserves_fallback_and_replay_policy() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let config_dir = TempDir::new().unwrap();
+    write_codex_auth(config_dir.path());
+
+    for stream in [false, true] {
+        check_transport_policy(config_dir.path(), Some("auto"), false, stream).await;
+        check_transport_policy(config_dir.path(), Some("websocket"), false, stream).await;
+        check_transport_policy(config_dir.path(), Some("http"), false, stream).await;
+        check_transport_policy(config_dir.path(), Some("auto"), true, stream).await;
+    }
+}
+
+#[tokio::test]
+async fn preheader_downstream_tcp_drop_closes_stalled_upstream_websocket() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let _zero_retry = ZeroRetryDelayGuard::new();
+    clear_codex_websocket_pool_for_tests();
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let (ws_accepted_tx, ws_accepted_rx) = oneshot::channel();
+    let (ws_closed_tx, ws_closed_rx) = oneshot::channel();
+    let origin_task = tokio::spawn(async move {
+        let (socket, _) = origin.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        // Wait for the full request frame, then hold without sending response headers.
+        while let Some(Ok(frame)) = ws.next().await {
+            if matches!(frame, Message::Text(_)) {
+                let _ = ws_accepted_tx.send(());
+                break;
+            }
+        }
+        while let Some(Ok(_)) = ws.next().await {}
+        let _ = ws_closed_tx.send(());
+    });
+
+    let config_dir = TempDir::new().unwrap();
+    write_codex_auth(config_dir.path());
+    let mut guards = clear_proxy_environment();
+    guards.extend(configure_codex(
+        config_dir.path(),
+        &format!("http://{origin_addr}/responses"),
+    ));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server_task = tokio::spawn(claude_code_proxy::server::serve_listener(
+        proxy_listener,
+        None,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let mut downstream = TcpStream::connect(proxy_addr).await.unwrap();
+    let body = json!({
+        "model": "gpt-5.6-sol",
+        "max_tokens": 64,
+        "stream": true,
+        "messages": [{"role": "user", "content": "stalled preheader test"}]
+    })
+    .to_string();
+    let http_req = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {proxy_addr}\r\nContent-Type: application/json\r\nX-Claude-Code-Session-Id: preheader-tcp-drop\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    downstream.write_all(http_req.as_bytes()).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), ws_accepted_rx)
+        .await
+        .expect("proxy did not forward request to upstream WebSocket")
+        .unwrap();
+
+    // Downstream disconnects BEFORE proxy writes any HTTP response headers!
+    drop(downstream);
+
+    tokio::time::timeout(Duration::from_secs(2), ws_closed_rx)
+        .await
+        .expect(
+            "dropping downstream TCP connection pre-header must close stalled upstream WebSocket",
+        )
+        .unwrap();
+
+    let _ = shutdown_tx.send(());
+    let _ = server_task.await;
+    origin_task.await.unwrap();
+    clear_codex_websocket_pool_for_tests();
+}
+
+#[tokio::test]
+async fn claude_ephemeral_forks_isolate_continuation_and_preserve_compaction_anchor() {
+    use claude_code_proxy::providers::codex::compaction::{
+        activate_compaction, begin_compaction, store_compaction,
+    };
+    use claude_code_proxy::providers::codex::translate::request::{
+        ResponsesContentPart, ResponsesInputItem,
+    };
+
+    let _env_lock = ENV_LOCK.lock().await;
+    let _zero_retry = ZeroRetryDelayGuard::new();
+    clear_codex_websocket_pool_for_tests();
+
+    let session_id = "e2e-fork-isolation-session-20261120";
+    let summary_text =
+        "SUMMARY_ANCHOR: detailed summary of prior session state preserved across forks.";
+
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        async fn next_ws_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+        ) -> serde_json::Value {
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Ping(payload) => ws.send(Message::Pong(payload)).await.unwrap(),
+                    Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        }
+
+        // Socket 1: Main turn 1 + Main turn 2 (must reuse socket and keep previous_response_id!).
+        let (s1, _) = origin.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        let r1 = next_ws_json(&mut ws1).await;
+        assert!(r1.get("previous_response_id").is_none());
+        let r1_input = r1["input"].as_array().unwrap();
+        assert!(
+            r1_input
+                .iter()
+                .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("compaction")),
+            "expected replayed compaction item in main turn 1 input: {r1}"
+        );
+        for event in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_m1"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"main reply 1"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_main_1","usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        ] {
+            ws1.send(Message::Text(event.to_string())).await.unwrap();
+        }
+
+        // Socket 2: Ephemeral /btw fork fails with 400. Must NOT carry resp_main_1!
+        let (s2, _) = origin.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        let r_fork = next_ws_json(&mut ws2).await;
+        assert!(
+            r_fork.get("previous_response_id").is_none(),
+            "ephemeral fork must not inherit main previous_response_id: {r_fork}"
+        );
+        ws2.send(Message::Text(
+            serde_json::json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {"status": 400, "code": "invalid_request", "message": "aborted fork"}
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+        // Main turn 2 still arrives on pooled ws1 with previous_response_id == resp_main_1!
+        let r2 = next_ws_json(&mut ws1).await;
+        assert_eq!(r2["previous_response_id"], "resp_main_1");
+        assert_eq!(r2["input"].as_array().unwrap().len(), 1);
+        for event in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_m2"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"main reply 2"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_main_2","usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        ] {
+            ws1.send(Message::Text(event.to_string())).await.unwrap();
+        }
+    });
+
+    let config_dir = TempDir::new().unwrap();
+    write_codex_auth(config_dir.path());
+    let mut guards = clear_proxy_environment();
+    guards.extend(configure_codex(
+        config_dir.path(),
+        &format!("http://{origin_addr}/responses"),
+    ));
+    guards.push(EnvGuard::set("CCP_CODEX_PREVIOUS_RESPONSE_ID", "1"));
+    guards.push(EnvGuard::set("CCP_CODEX_SERVER_COMPACTION", "1"));
+
+    let compact_attempt = begin_compaction(session_id, "gpt-5.6-sol");
+    assert!(store_compaction(
+        session_id,
+        compact_attempt,
+        vec![ResponsesInputItem::Compaction {
+            encrypted_content: "opaque-anchor".to_string(),
+        }],
+    ));
+    assert!(activate_compaction(
+        Some(session_id),
+        Some(compact_attempt),
+        "gpt-5.6-sol",
+        &[ResponsesInputItem::Message {
+            role: "assistant".to_string(),
+            content: vec![ResponsesContentPart::OutputText {
+                text: summary_text.to_string(),
+            }],
+        }],
+    ));
+
+    let proxy_app = app(Arc::new(Registry::with_default_alias()));
+    let post = |app: axum::Router, payload: serde_json::Value| async move {
+        app.oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .header("x-claude-code-session-id", session_id)
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+
+    // Main turn 1
+    let r1 = post(
+        proxy_app.clone(),
+        json!({
+            "model": "gpt-5.6-sol",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [
+                {"role": "user", "content": summary_text},
+                {"role": "user", "content": "turn 1"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Ephemeral /btw fork with mismatched message text & 400 failure must NOT disturb Main continuation or CompactionState!
+    let r_fork = post(
+        proxy_app.clone(),
+        json!({
+            "model": "gpt-5.4",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [
+                {"role": "user", "content": "different prefix"},
+                {"role": "user", "content": "<system-reminder>\nThis is a one-off response - there will be no follow-up turns\n</system-reminder>\nWhat port?"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r_fork.status(), StatusCode::BAD_REQUEST);
+
+    // Main turn 2 still reuses pooled WS + previous_response_id AND compaction anchor!
+    let r2 = post(
+        proxy_app.clone(),
+        json!({
+            "model": "gpt-5.6-sol",
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [
+                {"role": "user", "content": summary_text},
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "main reply 1"},
+                {"role": "user", "content": "turn 2"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    origin_task.await.unwrap();
     clear_codex_websocket_pool_for_tests();
 }

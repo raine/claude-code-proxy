@@ -1576,6 +1576,7 @@ mod tests {
 
     fn sample_request() -> MessagesRequest {
         MessagesRequest {
+            bypass_provider_effort_override: false,
             model: Some("claude-sonnet-4-5".to_string()),
             max_tokens: Some(1024),
             messages: vec![Message {

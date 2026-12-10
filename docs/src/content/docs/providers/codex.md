@@ -26,7 +26,19 @@ The proxy owns its tokens and does not read native Codex CLI credentials. It ref
 
 ## Models and fast mode
 
-Use `claude-code-proxy models` as the current catalog. Model access depends on your ChatGPT account. A model rejected by the subscription produces the upstream error verbatim.
+Select GPT-6.2 with `ANTHROPIC_MODEL=gpt-6.2-sol` or `ANTHROPIC_MODEL=gpt-6.2-astra`. Use `claude-code-proxy models` as the current catalog. Model access depends on your ChatGPT account. A model rejected by the subscription produces the upstream error verbatim.
+
+The proxy also reads the Codex CLI's optional `$CODEX_HOME/models_cache.json`
+(default `~/.codex/models_cache.json`) to recognize additional models. Listed
+entries marked `supported_in_api: true` appear in discovery; hidden entries
+with that flag can be requested explicitly. Catalog models use their
+`use_responses_lite` lane metadata. Built-in models and aliases are unchanged.
+
+The file is checked at most once per second. Missing, malformed, or oversized
+(over 8 MiB) files fall back to built-in models. Incomplete entries are skipped.
+The catalog is advisory: its age, CLI version, and account identity are not
+validated, and it does not guarantee access with the proxy's separate login.
+The proxy does not fetch models or read Codex CLI credentials.
 
 Claude-style aliases map to Codex models: `haiku` and `claude-haiku-*` to `gpt-6-luna`, `sonnet` and `claude-sonnet-*` to `gpt-6.1-terra`, and `opus` and `claude-opus-*` (including `claude-opus-5-5`) to `gpt-6.1-sol`.
 
@@ -46,6 +58,41 @@ When reasoning is enabled, the proxy requests an automatic reasoning summary and
 
 Claude Code summary compaction requests are capped at low effort by default because they perform extraction over a large transcript. `CCP_COMPACT_EFFORT=off` disables the cap, `none` removes reasoning, and another valid effort sets a different maximum. The cap never raises effort.
 
+## Usage reporting
+
+Terminal `/v1/messages` usage includes Codex reasoning counts in
+`output_tokens_details.thinking_tokens` and `output_tokens_details.reasoning_tokens`
+when available. Both fields report the same count, already included in
+`output_tokens`; do not add them to the output total.
+
+When a `codex.rate_limits` event supplies a subscription snapshot, usage also
+includes `codex_rate_limits`: optional `plan_type`, `limit_reached`, `primary`,
+and `secondary` fields. Windows contain available `used_percent`,
+`window_minutes`, and Unix-seconds `reset_at` values. This is a proxy extension,
+not a standard Anthropic field. Clients must tolerate unknown usage fields.
+The snapshot is event-derived, not synthesized from HTTP quota headers, so it
+may be absent depending on the upstream transport. Streaming terminal usage
+and non-streaming message usage use the same shape.
+
+## Responses lanes and parallel tools
+
+The gpt-5.6 and gpt-6 families use Responses Lite by default, except
+`gpt-6-astra`, which this fork always sends to the full Responses lane. Lite requires
+`parallel_tool_calls: false`, so function tools run serially. Set
+`codex.fullLane: true` or `CCP_CODEX_FULL_LANE=1` to use the full Responses lane
+for `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-sol`, `gpt-6.1-sol`,
+`gpt-6.1-terra`, `gpt-6.2-astra`, and `gpt-6.2-sol`. This permits parallel calls.
+The model decides whether to batch tools and respects explicit client
+restrictions on parallel calls.
+
+This is not a universal lane override: catalog-only models keep the lane
+specified in the local Codex model cache. Luna models stay on Lite.
+Automatic hosted web search uses the full lane
+regardless of this setting and remaps Luna to its Sol sibling. Forced standalone
+search uses `/alpha/search` instead. `/v1/responses` honors the setting;
+text-only `/v1/chat/completions` keeps its default lane. Full-lane availability
+and quota accounting depend on the upstream subscription; this setting is opt-in.
+
 ## Tools and multimodal input
 
 - Claude function tools and tool results map to Responses API function calls and outputs.
@@ -64,7 +111,7 @@ Claude Code summary compaction requests are capped at low effort by default beca
 
 ## Transport and continuation
 
-WebSocket is the default transport. Set `CCP_CODEX_TRANSPORT=http` for HTTP SSE, or `auto` to use WebSocket with HTTP fallback only when setup fails before a request is sent.
+`auto` is the default transport: it uses WebSocket with HTTP SSE fallback only when setup fails before a request is sent. Set `CCP_CODEX_TRANSPORT=websocket` for WebSocket-only behavior, or `http` for HTTP SSE. A failure after a request is sent does not trigger HTTP replay.
 
 On the HTTP transport, the proxy waits five minutes for the response headers before failing the request. Codex withholds the response head until the model produces its first output, so a large request to a high-effort model can hold it for minutes. `CCP_CODEX_HEADER_TIMEOUT_MS` or `codex.headerTimeoutMs` changes that bound.
 
@@ -73,6 +120,8 @@ WebSocket setup honors `HTTP_PROXY` for `ws://`, `HTTPS_PROXY` for the default `
 `CCP_CODEX_PREVIOUS_RESPONSE_ID=1` enables append-only WebSocket continuation. A valid identity containing only a Claude Code session ID owns the Main continuation for that session. Each valid direct Agent ID owns an independent continuation and reusable WebSocket within the same session. Nested Agents are keyed by their direct child ID; the parent ID is validated but does not become part of the owner key. The proxy sends `previous_response_id` only when the translated request shape and transcript extension are safe, and only on the exact live WebSocket that produced that response.
 
 An absent, malformed, or ambiguous identity does not reject the HTTP request; that request proceeds without continuation or WebSocket reuse. If the originating socket is missing, dead, or has been replaced, the proxy retries once with the full translated input and without the stale response ID. Continuation and connection state is held only in memory and is lost when the proxy restarts.
+
+Claude Code background requests that share the Main session ID, such as prompt suggestions, away summaries, session renames, `/btw` side questions, and memory extraction, are recognized by their final user message and get their own continuation and WebSocket. They can read the session's native compaction history but never replace or invalidate it, so they do not break the Main conversation's continuation.
 
 Detected auto-review classifier subrequests are intentionally stateless even when valid session and Agent headers are present. They neither consume nor publish continuation or WebSocket ownership.
 

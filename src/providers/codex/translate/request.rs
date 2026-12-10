@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::anthropic::schema::MessagesRequest;
 use crate::config;
 use crate::providers::translate_shared::{
-    ContentBlock, flatten_system_text, image_source_to_url, normalize_content, parallel_tool_calls,
-    read_effort,
+    ContentBlock, claude_background_fork_label, flatten_system_text, image_source_to_url,
+    normalize_content, parallel_tool_calls, read_effort,
 };
 
 use super::model_allowlist::service_tier_for_model;
@@ -350,11 +350,32 @@ fn is_compact_message_content(content: &Value) -> bool {
     }
 }
 
+/// Claude Code appends a `system`-role message after the user turn when a
+/// `UserPromptSubmit` hook or an output style emits text, so the compaction
+/// instruction is carried by the final *user* message, not the final message.
+/// Trailing `system` messages are skipped; any other trailing role still means
+/// the request is not a compaction boundary.
 pub(crate) fn is_compact_messages_request(request: &MessagesRequest) -> bool {
     is_compact_request(flatten_system_text(request.extra.get("system")).as_deref())
-        || request.messages.last().is_some_and(|message| {
-            message.role == "user" && is_compact_message_content(&message.content)
-        })
+        || request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role != "system")
+            .is_some_and(|message| {
+                message.role == "user" && is_compact_message_content(&message.content)
+            })
+}
+
+/// Identifies Claude Code background/ephemeral forks (see
+/// [`claude_background_fork_label`]) so they can be isolated from the main
+/// session's continuation and compaction state. A compaction request is never
+/// a fork.
+pub(crate) fn claude_ephemeral_fork_label(request: &MessagesRequest) -> Option<&'static str> {
+    if is_compact_messages_request(request) {
+        return None;
+    }
+    claude_background_fork_label(request)
 }
 
 /// Reasoning-effort cap applied to compaction requests, or None when the
@@ -526,6 +547,7 @@ fn translate_request_inner(
             "ws_request_header_x_openai_internal_codex_responses_lite".to_string(),
             "true".to_string(),
         )]));
+        // Responses Lite rejects parallel_tool_calls: true.
         out.parallel_tool_calls = false;
 
         let mut prefix = Vec::new();
@@ -588,7 +610,7 @@ fn translate_request_inner(
 
     let effort = read_effort(req)?;
     let codex_effort = to_codex_effort(effort);
-    let mut resolved_effort = if apply_codex_config {
+    let mut resolved_effort = if apply_codex_config && !req.bypass_provider_effort_override {
         resolve_effort(codex_effort)?
     } else {
         codex_effort
@@ -1937,6 +1959,60 @@ mod tests {
     }
 
     #[test]
+    fn compact_request_detected_when_hook_system_message_follows_user() {
+        // Claude Code 2.1.319 shape: the compaction instruction is appended to the
+        // user's text and a `system`-role hook/output-style message comes last.
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-6-astra",
+            "messages": [
+                {"role": "user", "content": "prior turn"},
+                {"role": "assistant", "content": "prior reply"},
+                {
+                    "role": "user",
+                    "content": concat!(
+                        "Filler 3 of 3: write about 150 words on an everyday object.\n",
+                        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n",
+                        "Your task is to create a detailed summary of the conversation so far, ",
+                        "paying close attention to the user's explicit requests."
+                    )
+                },
+                {
+                    "role": "system",
+                    "content": concat!(
+                        "Concise output style is active.\n\n",
+                        "UserPromptSubmit hook success: [TOPOLOGY] least-complex topology"
+                    )
+                }
+            ],
+            "system": "You are Claude Code."
+        }))
+        .unwrap();
+
+        assert!(is_compact_messages_request(&req));
+    }
+
+    #[test]
+    fn compact_message_not_detected_when_assistant_message_follows_user() {
+        let req: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-6-astra",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": concat!(
+                        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n",
+                        "Your task is to create a detailed summary of the conversation so far."
+                    )
+                },
+                {"role": "assistant", "content": "Summary: ..."}
+            ],
+            "system": "You are Claude Code."
+        }))
+        .unwrap();
+
+        assert!(!is_compact_messages_request(&req));
+    }
+
+    #[test]
     fn compact_message_markers_must_be_in_final_user_message() {
         let req: MessagesRequest = serde_json::from_value(json!({
             "model": "gpt-5.6-sol",
@@ -2687,5 +2763,69 @@ mod tests {
             out.input.get(reasoning_index + 1),
             Some(ResponsesInputItem::Message { role, .. }) if role == "assistant"
         ));
+    }
+
+    #[test]
+    fn claude_ephemeral_fork_label_ignores_compact_assistant_and_regular_turns() {
+        let compact: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-6.1-sol",
+            "messages": [
+                {"role": "user", "content": "# Dream: Memory Consolidation"},
+                {
+                    "role": "user",
+                    "content": concat!(
+                        "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n",
+                        "Your task is to create a detailed summary of the conversation so far."
+                    )
+                }
+            ],
+            "system": "You are a helpful AI assistant tasked with summarizing conversations."
+        }))
+        .unwrap();
+        assert_eq!(claude_ephemeral_fork_label(&compact), None);
+
+        let assistant_only: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-6.1-sol",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "# Dream: Memory Consolidation"},
+                {"role": "user", "content": "continue"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(claude_ephemeral_fork_label(&assistant_only), None);
+
+        let marker_in_history: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-6.1-sol",
+            "messages": [
+                {"role": "user", "content": "Why does the proxy match \"# Dream: Memory Consolidation\"?"},
+                {"role": "assistant", "content": "It marks a background fork."},
+                {"role": "user", "content": "ok, continue"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(claude_ephemeral_fork_label(&marker_in_history), None);
+
+        let hook_after_fork: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-6.1-sol",
+            "messages": [
+                {"role": "user", "content": "main turn"},
+                {"role": "assistant", "content": "main reply"},
+                {"role": "user", "content": "[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"},
+                {"role": "system", "content": "UserPromptSubmit hook success"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            claude_ephemeral_fork_label(&hook_after_fork),
+            Some("fork:prompt_suggestion")
+        );
+
+        let normal: MessagesRequest = serde_json::from_value(json!({
+            "model": "gpt-6.1-sol",
+            "messages": [{"role": "user", "content": "fix the bug in websocket.rs"}]
+        }))
+        .unwrap();
+        assert_eq!(claude_ephemeral_fork_label(&normal), None);
     }
 }
