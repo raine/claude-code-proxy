@@ -26,7 +26,7 @@ The proxy owns its tokens and does not read native Codex CLI credentials. It ref
 
 ## Models and fast mode
 
-Select GPT-6.2 with `ANTHROPIC_MODEL=gpt-6.2-sol` or `ANTHROPIC_MODEL=gpt-6.2-astra`. Use `claude-code-proxy models` as the current catalog. Model access depends on your ChatGPT account. A model rejected by the subscription produces the upstream error verbatim.
+Select GPT-6.3 Astra with `ANTHROPIC_MODEL=gpt-6.3-astra`. GPT-6.2 remains available as `gpt-6.2-sol` or `gpt-6.2-astra`. Use `claude-code-proxy models` as the current catalog. Model access depends on your ChatGPT account. A model rejected by the subscription produces the upstream error verbatim.
 
 The proxy also reads the Codex CLI's optional `$CODEX_HOME/models_cache.json`
 (default `~/.codex/models_cache.json`) to recognize additional models. Listed
@@ -78,7 +78,7 @@ The gpt-5.6 and gpt-6 families use Responses Lite by default. Lite requires
 `parallel_tool_calls: false`, so function tools run serially. Set
 `codex.fullLane: true` or `CCP_CODEX_FULL_LANE=1` to use the full Responses lane
 for `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6.1-sol`,
-`gpt-6.1-terra`, `gpt-6.2-astra`, and `gpt-6.2-sol`. This permits parallel calls.
+`gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol`, and `gpt-6.3-astra`. This permits parallel calls.
 The model decides whether to batch tools and respects explicit client
 restrictions on parallel calls.
 

@@ -144,6 +144,15 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         .unwrap();
     assert!(listing.to_string().contains("gpt-test-future-fast"));
     assert!(!listing.to_string().contains("gpt-test-hidden"));
+    let ids: Vec<_> = listing["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"gpt-6.3-astra"));
+    assert!(ids.contains(&"gpt-6.3-astra-fast"));
+    assert!(!ids.contains(&"gpt-6.3-astra-ultrafast"));
 
     for (requested, expected, lite, tier) in [
         (
@@ -169,6 +178,13 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         ),
         ("gpt-6.2-astra", "gpt-6.2-astra", true, None),
         ("gpt-6.2-sol-fast", "gpt-6.2-sol", true, Some("priority")),
+        ("gpt-6.3-astra", "gpt-6.3-astra", true, None),
+        (
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
+            true,
+            Some("priority"),
+        ),
     ] {
         let response = client
             .post(format!("{url}/v1/responses"))
