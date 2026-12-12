@@ -350,17 +350,30 @@ fn map_reasoning_effort(req: &MessagesRequest, model: &str) -> anyhow::Result<Op
         return Ok(None);
     };
     let id = model.to_ascii_lowercase();
-    if [
-        "glm-5.2", "glm-5-2", "glm-5p2", "glm-5.3", "glm-5-3", "glm-5p3",
-    ]
-    .iter()
-    .any(|needle| id.contains(needle))
+    if id == "minimax-m4" {
+        return Ok(Some(effort.into()));
+    }
+    if ["glm-5.2", "glm-5-2", "glm-5p2"]
+        .iter()
+        .any(|needle| id.contains(needle))
     {
         return match effort {
             "high" => Ok(Some("high".into())),
             "xhigh" | "max" => Ok(Some("max".into())),
             other => anyhow::bail!(
                 "OpenCode Go model {model} does not support reasoning effort {other}; use high, xhigh, or max"
+            ),
+        };
+    }
+    if ["glm-5.3", "glm-5-3", "glm-5p3", "glm-5.4"]
+        .iter()
+        .any(|needle| id.contains(needle))
+    {
+        return match effort {
+            "low" | "high" | "max" => Ok(Some(effort.into())),
+            "xhigh" => Ok(Some("max".into())),
+            other => anyhow::bail!(
+                "OpenCode Go model {model} does not support reasoning effort {other}; use low, high, xhigh, or max"
             ),
         };
     }

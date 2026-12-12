@@ -17,6 +17,7 @@ use once_cell::sync::Lazy;
 
 use crate::anthropic::schema::MessagesRequest;
 use crate::providers::cursor::client::{LiveEvent, LiveRun};
+use crate::providers::cursor::continuation::Segment;
 use crate::providers::cursor::proto;
 use crate::providers::cursor::sse::{CursorSseFramer, format_sse_error};
 use crate::providers::cursor::tool_use_xml::{CursorToolUseXmlParser, RecoveredCursorEvent};
@@ -83,6 +84,11 @@ pub struct LiveBridge {
     pub allowed: Option<BTreeSet<String>>,
     /// Estimated size of the request that opened or resumed the run.
     pub input_floor: u64,
+    /// The transcript the run has seen, when its conversation is kept for the
+    /// next request.
+    pub segment: Option<Segment>,
+    /// Whether the run continued a stored conversation.
+    pub continued: bool,
     last_activity: Instant,
 }
 
@@ -94,6 +100,8 @@ impl LiveBridge {
             pending: None,
             allowed,
             input_floor: 0,
+            segment: None,
+            continued: false,
             last_activity: Instant::now(),
         }
     }
@@ -118,30 +126,55 @@ impl std::fmt::Debug for LiveBridge {
 
 static BRIDGE_REGISTRY: Lazy<Mutex<Vec<LiveBridge>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// One open run per session.
+/// The parked runs, any number per session.
 ///
-/// Every path out of the pump removes the entry: a finished turn, a dead run
-/// and a new run for the same session all drop it, and [`Self::sweep`] drops
-/// what nobody came back for. An entry without a pending exec never blocks the
-/// next request's own exec -- the caller only resumes when the request carries
-/// the matching `tool_result`, and drops the entry otherwise.
+/// One Claude Code session id is shared by the main thread and all its
+/// subagents, so each stream of the session can have its own parked run. A
+/// request claims only the run whose pending exec it answers, and drops only
+/// the run whose `tool_use` it carries without a result (that stream moved
+/// on). Runs of other streams stay parked, and [`Self::sweep`] drops what
+/// nobody came back for. A parked run never blocks the next request's own
+/// exec: a request that claims nothing starts its own run.
 pub struct BridgeRegistry;
 
 impl BridgeRegistry {
-    /// Store a run, replacing any entry the session already had.
+    /// Park a run next to the runs the session already has.
     pub fn insert(bridge: LiveBridge) {
-        let mut registry = BRIDGE_REGISTRY.lock().unwrap();
-        registry.retain(|entry| entry.session_id != bridge.session_id);
-        registry.push(bridge);
+        BRIDGE_REGISTRY.lock().unwrap().push(bridge);
     }
 
-    /// Remove and return the session's run.
-    pub fn take(session_id: &str) -> Option<LiveBridge> {
+    /// Remove and return the session's run whose pending exec this request
+    /// answers, with the messages that send the result to the run.
+    ///
+    /// A run whose `tool_use` is in the request without its `tool_result`
+    /// belongs to this request's stream, which moved on: it is dropped, which
+    /// closes its stream upstream. A run whose `tool_use` the request does not
+    /// carry belongs to another stream and stays parked.
+    pub fn claim(
+        session_id: &str,
+        body: &MessagesRequest,
+    ) -> Option<(LiveBridge, Vec<proto::AgentClientMessage>)> {
         let mut registry = BRIDGE_REGISTRY.lock().unwrap();
-        let position = registry
-            .iter()
-            .position(|entry| entry.session_id == session_id)?;
-        Some(registry.swap_remove(position))
+        let mut claimed = None;
+        for entry in std::mem::take(&mut *registry) {
+            let Some(pending) = entry
+                .pending
+                .as_ref()
+                .filter(|_| entry.session_id == session_id)
+            else {
+                registry.push(entry);
+                continue;
+            };
+            if claimed.is_none()
+                && let Some(result) = find_tool_result(body, &pending.tool_use_id)
+            {
+                let payload = exec_result_messages(pending, result);
+                claimed = Some((entry, payload));
+            } else if !has_tool_use(body, &pending.tool_use_id) {
+                registry.push(entry);
+            }
+        }
+        claimed
     }
 
     pub fn remove(session_id: &str) {
@@ -230,6 +263,20 @@ pub fn find_tool_result<'a>(
         }
     }
     None
+}
+
+/// Whether an assistant message of the request holds the `tool_use` block
+/// `tool_use_id`.
+fn has_tool_use(body: &MessagesRequest, tool_use_id: &str) -> bool {
+    body.messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.content.as_array())
+        .flatten()
+        .any(|block| {
+            block.get("type").and_then(|t| t.as_str()) == Some("tool_use")
+                && block.get("id").and_then(|id| id.as_str()) == Some(tool_use_id)
+        })
 }
 
 /// Render the content of a `tool_result` block into a string.
@@ -343,12 +390,19 @@ pub async fn pump_live_bridge(
                     }
                     if let Some(text) = update.text_delta.as_ref()
                         && !text.text.is_empty()
-                        && pump_text(&text.text, &mut xml, &mut framer)
+                        && let Some(trailing) = pump_text(&text.text, &mut xml, &mut framer)
                     {
+                        // Claude Code only sees the first call. Anything the
+                        // agent wrote after it stays in Cursor's turn, so that
+                        // conversation no longer matches the transcript.
+                        if trailing {
+                            bridge.segment = None;
+                        }
                         sink(&framer.take_output());
                         return PumpOutcome::Replay;
                     }
                     if let Some(usage) = update.turn_ended.as_ref() {
+                        log_turn_usage(usage, bridge.continued);
                         framer.record_usage(
                             usage.input_tokens,
                             usage.output_tokens,
@@ -376,27 +430,91 @@ pub async fn pump_live_bridge(
     }
 }
 
+/// Read a run to the end of its turn after the pump stopped on a tool call
+/// recovered from the text channel, so the server records the reply that holds
+/// it and sends its final checkpoint.
+///
+/// Returns `false` when the turn cannot end without Claude Code (the agent
+/// asked for a tool), writes text Claude Code never receives, fails, or
+/// outlasts `limit`.
+pub async fn drain_to_turn_end(bridge: &mut LiveBridge, limit: Duration) -> bool {
+    let drain = async {
+        while let Some(event) = bridge.run.events.recv().await {
+            match event {
+                LiveEvent::Message(message) => {
+                    if let Some(update) = message.interaction_update.as_ref() {
+                        if update
+                            .text_delta
+                            .as_ref()
+                            .is_some_and(|text| !text.text.trim().is_empty())
+                        {
+                            return false;
+                        }
+                        if let Some(usage) = update.turn_ended.as_ref() {
+                            log_turn_usage(usage, bridge.continued);
+                        }
+                    }
+                    let Some(exec) = message.exec_server_message.as_ref() else {
+                        continue;
+                    };
+                    match exec_action(exec, bridge.allowed.as_ref()) {
+                        ExecAction::Call { .. } => return false,
+                        ExecAction::Answer(reply) => {
+                            if !answer(exec, reply, &bridge.run).await {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                LiveEvent::End => return true,
+                LiveEvent::Error(_) => return false,
+            }
+        }
+        // The reader only stops without an event when the run is gone.
+        false
+    };
+    tokio::time::timeout(limit, drain).await.unwrap_or(false)
+}
+
+/// One line per run: the upstream's own token counts, which Claude Code's
+/// counters do not show, next to whether the run continued a conversation.
+fn log_turn_usage(usage: &proto::TurnEnded, continued: bool) {
+    let mut fields = serde_json::Map::new();
+    fields.insert("continued".into(), continued.into());
+    fields.insert("inputTokens".into(), usage.input_tokens.into());
+    fields.insert("outputTokens".into(), usage.output_tokens.into());
+    fields.insert("cacheReadTokens".into(), usage.cache_read_tokens.into());
+    fields.insert("cacheWriteTokens".into(), usage.cache_write_tokens.into());
+    crate::logging::create_logger("cursor").info("cursor_turn_usage", Some(fields));
+}
+
 /// Feed one text delta through the XML recovery parser.
 ///
-/// Returns `true` when a `<tool_use>` was recovered: the text channel cannot
-/// answer it, so the pump stops there.
+/// Returns `Some` when a `<tool_use>` was recovered: the text channel cannot
+/// answer it, so the pump stops there. The flag tells whether the delta held
+/// more than whitespace after the call, which the client never receives.
 fn pump_text(
     text: &str,
     xml: &mut CursorToolUseXmlParser,
     framer: &mut CursorSseFramer<'_>,
-) -> bool {
-    for event in xml.push(text) {
+) -> Option<bool> {
+    let mut events = xml.push(text).into_iter();
+    while let Some(event) = events.next() {
         match event {
             RecoveredCursorEvent::Text(text) => framer.emit_text_delta(&text),
             RecoveredCursorEvent::ToolUse(tool_use) => {
                 let input_json =
                     serde_json::to_string(&tool_use.input).unwrap_or_else(|_| "{}".to_string());
                 framer.emit_tool_pause(&tool_use.id, &tool_use.name, &input_json);
-                return true;
+                let trailing = events.chain(xml.flush()).any(|event| match event {
+                    RecoveredCursorEvent::Text(text) => !text.trim().is_empty(),
+                    RecoveredCursorEvent::ToolUse(_) => true,
+                });
+                return Some(trailing);
             }
         }
     }
-    false
+    None
 }
 
 fn flush_xml(
@@ -953,15 +1071,33 @@ fn stream_close_message(pending: &PendingExec) -> proto::AgentClientMessage {
     }
 }
 
+/// Serializes the tests, in any module, that share the global bridge registry.
+#[cfg(test)]
+pub(crate) static TEST_REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+
+/// Park a run backed by an in-memory channel: enough for the registry, with no
+/// HTTP stream to leak in a test. `pending` is the `tool_use` id it waits on.
+#[cfg(test)]
+pub(crate) fn park_test_run(session_id: &str, pending: Option<&str>) {
+    let (_events_tx, events) = tokio::sync::mpsc::channel(1);
+    let run = LiveRun::for_test(events);
+    let mut bridge = LiveBridge::new(session_id.to_string(), run, None);
+    bridge.pending = pending.map(|tool_use_id| PendingExec {
+        tool_use_id: tool_use_id.to_string(),
+        id: 1,
+        exec_id: "exec-1".to_string(),
+        kind: PendingExecKind::Read {
+            path: "/tmp/a".to_string(),
+        },
+    });
+    BridgeRegistry::insert(bridge);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::providers::cursor::test_frames;
     use prost::Message as _;
-    use std::sync::Mutex;
-
-    /// Serialize tests that share the global bridge registry.
-    static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
     fn exec_message(id: u32, exec_id: &str) -> proto::ExecServerMessage {
         proto::ExecServerMessage {
@@ -1689,32 +1825,36 @@ mod tests {
     // Registry lifecycle
     // -----------------------------------------------------------------------
 
-    /// A new run for a session replaces the old entry instead of hiding behind
-    /// it, a finished turn removes its own entry, and a run nobody came back
-    /// for expires by age.
+    /// A second stream's run parks next to the first instead of evicting it,
+    /// a run is claimed only by its own session, claiming removes the run, and
+    /// a run nobody came back for expires by age.
     #[tokio::test]
     async fn bridge_registry_never_keeps_a_stale_entry() {
-        let _lock = REGISTRY_LOCK.lock().unwrap();
+        let _lock = TEST_REGISTRY_LOCK.lock().unwrap();
         BridgeRegistry::clear();
         assert_eq!(BridgeRegistry::active_count(), 0);
 
-        insert_bridge("session-a", Some("toolu_old"));
+        park_test_run("session-a", Some("toolu_old"));
         assert_eq!(BridgeRegistry::active_count(), 1);
-        insert_bridge("session-a", None);
-        assert_eq!(BridgeRegistry::active_count(), 1);
-        assert!(
-            BridgeRegistry::take("session-a").unwrap().pending.is_none(),
-            "a new run replaces the old entry"
+        park_test_run("session-a", Some("toolu_new"));
+        assert_eq!(
+            BridgeRegistry::active_count(),
+            2,
+            "a new run parks next to the session's other run"
         );
-        assert_eq!(BridgeRegistry::active_count(), 0);
+        assert!(
+            BridgeRegistry::claim("session-b", &answered("toolu_old")).is_none(),
+            "another session never claims the run"
+        );
+        BridgeRegistry::clear();
 
-        // Taking is what removes a finished turn's run.
-        insert_bridge("session-b", Some("toolu_1"));
-        assert!(BridgeRegistry::take("session-b").is_some());
+        // Claiming is what removes a resumed run.
+        park_test_run("session-b", Some("toolu_1"));
+        assert!(BridgeRegistry::claim("session-b", &answered("toolu_1")).is_some());
         assert_eq!(BridgeRegistry::active_count(), 0);
 
         // A run nobody returns for expires by age.
-        insert_bridge("session-c", None);
+        park_test_run("session-c", None);
         assert_eq!(BridgeRegistry::sweep(Duration::from_secs(600)), 0);
         assert_eq!(BridgeRegistry::active_count(), 1);
         assert_eq!(BridgeRegistry::sweep(Duration::from_secs(0)), 1);
@@ -1723,42 +1863,97 @@ mod tests {
         BridgeRegistry::clear();
     }
 
-    /// A parked run must never block the next exec: the caller resumes only
-    /// when the request carries the matching tool_result, and drops the run
-    /// otherwise, so the request's own exec runs.
+    /// A parked run must never block the next exec: a request that answers no
+    /// parked run claims nothing, so the request's own exec runs.
     #[tokio::test]
     async fn a_run_without_a_pending_exec_does_not_block_the_next_exec() {
-        let _lock = REGISTRY_LOCK.lock().unwrap();
+        let _lock = TEST_REGISTRY_LOCK.lock().unwrap();
         BridgeRegistry::clear();
-        insert_bridge("session-d", None);
+        park_test_run("session-d", None);
 
         let exec = read_exec(1, "exec-1", "/tmp/a");
-        let parked = BridgeRegistry::take("session-d").expect("parked run");
-        assert!(parked.pending.is_none());
+        assert!(BridgeRegistry::claim("session-d", &answered("toolu_1")).is_none());
         assert!(
             matches!(exec_action(&exec, None), ExecAction::Call { .. }),
             "the request's own exec still reaches Claude Code"
         );
+
+        BridgeRegistry::clear();
+    }
+
+    /// Two streams of one session (two subagents, or a subagent and the main
+    /// thread) each park a run; each request resumes its own run only.
+    #[tokio::test]
+    async fn the_result_for_one_parked_run_leaves_the_other_parked() {
+        let _lock = TEST_REGISTRY_LOCK.lock().unwrap();
+        BridgeRegistry::clear();
+        park_test_run("session-e", Some("toolu_a"));
+        park_test_run("session-e", Some("toolu_b"));
+
+        let (run_a, payload) =
+            BridgeRegistry::claim("session-e", &answered("toolu_a")).expect("run A resumes");
+        assert_eq!(run_a.pending.unwrap().tool_use_id, "toolu_a");
+        assert!(!payload.is_empty(), "the result is sent to run A");
+        assert_eq!(BridgeRegistry::active_count(), 1, "run B stays parked");
+
+        let (run_b, _) =
+            BridgeRegistry::claim("session-e", &answered("toolu_b")).expect("run B resumes");
+        assert_eq!(run_b.pending.unwrap().tool_use_id, "toolu_b");
         assert_eq!(BridgeRegistry::active_count(), 0);
 
         BridgeRegistry::clear();
     }
 
-    /// Insert a run backed by an in-memory channel: enough for the registry,
-    /// with no HTTP stream to leak in a test.
-    fn insert_bridge(session_id: &str, pending: Option<&str>) {
-        let (_events_tx, events) = tokio::sync::mpsc::channel(1);
-        let run = LiveRun::for_test(events);
-        let mut bridge = LiveBridge::new(session_id.to_string(), run, None);
-        bridge.pending = pending.map(|tool_use_id| PendingExec {
-            tool_use_id: tool_use_id.to_string(),
-            id: 1,
-            exec_id: "exec-1".to_string(),
-            kind: PendingExecKind::Read {
-                path: "/tmp/a".to_string(),
-            },
-        });
-        BridgeRegistry::insert(bridge);
+    /// A request that carries a run's tool call without its result moved on
+    /// from that call: only that run is dropped.
+    #[tokio::test]
+    async fn a_request_that_moved_on_drops_only_its_own_run() {
+        let _lock = TEST_REGISTRY_LOCK.lock().unwrap();
+        BridgeRegistry::clear();
+        park_test_run("session-f", Some("toolu_a"));
+        park_test_run("session-f", Some("toolu_b"));
+
+        let moved_on = request(serde_json::json!([
+            {"role": "user", "content": "read a"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_a", "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": "never mind, do something else"}
+        ]));
+        assert!(BridgeRegistry::claim("session-f", &moved_on).is_none());
+        assert_eq!(BridgeRegistry::active_count(), 1);
+        assert!(
+            BridgeRegistry::claim("session-f", &answered("toolu_a")).is_none(),
+            "run A was dropped"
+        );
+        assert!(
+            BridgeRegistry::claim("session-f", &answered("toolu_b")).is_some(),
+            "run B stayed parked"
+        );
+
+        BridgeRegistry::clear();
+    }
+
+    fn request(messages: serde_json::Value) -> MessagesRequest {
+        serde_json::from_value(serde_json::json!({
+            "model": "cursor:gpt-5.5",
+            "stream": true,
+            "messages": messages
+        }))
+        .unwrap()
+    }
+
+    /// A request whose last turn answers the tool call `tool_use_id`.
+    fn answered(tool_use_id: &str) -> MessagesRequest {
+        request(serde_json::json!([
+            {"role": "user", "content": "read a file"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": tool_use_id, "name": "Read", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tool_use_id, "content": "text"}
+            ]}
+        ]))
     }
 
     #[test]
