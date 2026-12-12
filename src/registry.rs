@@ -475,6 +475,8 @@ mod tests {
             "gpt-6.2-astra-fast",
             "gpt-6.2-sol",
             "gpt-6.2-sol-fast",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
         ] {
             assert_eq!(
                 registry.provider_for_model(model, None).unwrap().name(),

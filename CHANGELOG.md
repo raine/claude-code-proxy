@@ -3,6 +3,11 @@ title: Changelog
 description: Release notes for claude-code-proxy.
 ---
 
+## Unreleased
+
+- Codex users can select GPT-6.3 Astra with `gpt-6.3-astra` or its
+  `gpt-6.3-astra-fast` priority-tier variant.
+
 ## v0.1.51 (2026-12-04)
 
 - Cursor subagents and Claude Code background requests, such as progress
