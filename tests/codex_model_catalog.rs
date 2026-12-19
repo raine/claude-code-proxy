@@ -169,6 +169,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         ),
         ("gpt-6.2-astra", "gpt-6.2-astra", true, None),
         ("gpt-6.2-sol-fast", "gpt-6.2-sol", true, Some("priority")),
+        ("gpt-6.3-astra", "gpt-6.3-astra", true, None),
         (
             "gpt-6.3-astra-fast",
             "gpt-6.3-astra",
