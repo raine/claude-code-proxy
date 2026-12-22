@@ -16,6 +16,10 @@ use super::reducer::{
 
 const BUFFERED_READ_REPAIR_TRAILING_WHITESPACE_BYTES: usize = 1_024;
 const BUFFERED_TOOL_MAX_ARGS_BYTES: usize = 5_000_000;
+// Healthy turns finish a handful of reasoning items before text or a tool call (17 at most in a
+// week of real sessions). A degenerate upstream response keeps finishing reasoning items with no
+// summary forever (thousands, several per second), so neither idle timeout ever fires.
+const MAX_CONSECUTIVE_REASONING_ITEMS: usize = 64;
 
 enum LiveBlock {
     Text {
@@ -62,6 +66,7 @@ pub struct LiveStreamTranslator {
     anthropic_index: usize,
     thinking: Option<LiveThinking>,
     reasoning_by_output_index: HashMap<usize, PendingReasoning>,
+    consecutive_reasoning_items: usize,
     saw_tool_use: bool,
     web_search_requests: usize,
     web_searches: Vec<LiveWebSearch>,
@@ -97,6 +102,7 @@ impl LiveStreamTranslator {
             anthropic_index: 0,
             thinking: None,
             reasoning_by_output_index: HashMap::new(),
+            consecutive_reasoning_items: 0,
             saw_tool_use: false,
             web_search_requests: 0,
             web_searches: Vec::new(),
@@ -186,6 +192,11 @@ impl LiveStreamTranslator {
             }
             "response.output_item.done" => {
                 self.output_item_done(payload, traffic, &mut out);
+                if self.consecutive_reasoning_items > MAX_CONSECUTIVE_REASONING_ITEMS {
+                    return Err(format!(
+                        "Codex response produced more than {MAX_CONSECUTIVE_REASONING_ITEMS} reasoning items in a row without text or a tool call"
+                    ));
+                }
             }
             "response.completed" | "response.incomplete" | "response.done" => {
                 self.finish(payload, traffic, &mut out);
@@ -317,6 +328,9 @@ impl LiveStreamTranslator {
         };
         let output_index = output_index(payload);
         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if item_type != "reasoning" {
+            self.consecutive_reasoning_items = 0;
+        }
 
         match item_type {
             "reasoning" => {
@@ -668,6 +682,7 @@ impl LiveStreamTranslator {
                 .entry(output_index)
                 .or_default()
                 .capture(item);
+            self.consecutive_reasoning_items += 1;
             let had_active_summary = self
                 .thinking
                 .is_some_and(|thinking| thinking.output_index == output_index);
@@ -1724,5 +1739,63 @@ mod tests {
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains(r#""type":"signature_delta""#));
         assert!(translator.has_semantic_output());
+    }
+
+    fn reasoning_item(
+        translator: &mut LiveStreamTranslator,
+        output_index: usize,
+    ) -> Result<Vec<u8>, String> {
+        let id = format!("rs_{output_index}");
+        translator.accept(
+            &json!({
+                "type":"response.output_item.added",
+                "output_index":output_index,
+                "item":{"type":"reasoning","id":id,"encrypted_content":"opaque"}
+            }),
+            None,
+        )?;
+        translator.accept(
+            &json!({
+                "type":"response.output_item.done",
+                "output_index":output_index,
+                "item":{"type":"reasoning","id":id}
+            }),
+            None,
+        )
+    }
+
+    #[test]
+    fn endless_reasoning_without_output_fails_the_stream() {
+        let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.5");
+        for output_index in 0..MAX_CONSECUTIVE_REASONING_ITEMS {
+            reasoning_item(&mut translator, output_index).unwrap();
+        }
+
+        let err = reasoning_item(&mut translator, MAX_CONSECUTIVE_REASONING_ITEMS).unwrap_err();
+
+        assert!(err.contains("reasoning items in a row"));
+    }
+
+    #[test]
+    fn text_between_reasoning_items_resets_the_reasoning_limit() {
+        let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.5");
+        for output_index in 0..MAX_CONSECUTIVE_REASONING_ITEMS {
+            reasoning_item(&mut translator, output_index).unwrap();
+        }
+        let message_index = MAX_CONSECUTIVE_REASONING_ITEMS;
+        translator
+            .accept(
+                &json!({
+                    "type":"response.output_item.added",
+                    "output_index":message_index,
+                    "item":{"type":"message","id":"msg_item"}
+                }),
+                None,
+            )
+            .unwrap();
+
+        for output_index in message_index + 1..=message_index + MAX_CONSECUTIVE_REASONING_ITEMS {
+            reasoning_item(&mut translator, output_index).unwrap();
+        }
     }
 }
