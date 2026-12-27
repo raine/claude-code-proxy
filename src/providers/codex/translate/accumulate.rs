@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use crate::traffic::TrafficCapture;
 
-use super::IncompleteResponsePolicy;
+use super::ResponsePolicy;
 use super::reducer::{
     AnthropicUsage, ReducerEvent, UpstreamStreamError, map_codex_usage_to_anthropic,
     reduce_upstream_bytes_with_policy,
@@ -18,7 +18,7 @@ pub fn accumulate_response(
         upstream,
         message_id,
         model,
-        IncompleteResponsePolicy::Error,
+        ResponsePolicy::Codex,
         None,
     )
 }
@@ -33,7 +33,7 @@ pub fn accumulate_response_with_traffic(
         upstream,
         message_id,
         model,
-        IncompleteResponsePolicy::Error,
+        ResponsePolicy::Codex,
         traffic,
     )
 }
@@ -42,25 +42,19 @@ pub(crate) fn accumulate_response_with_policy(
     upstream: &[u8],
     message_id: &str,
     model: &str,
-    incomplete_response_policy: IncompleteResponsePolicy,
+    response_policy: ResponsePolicy,
 ) -> Result<Value, anyhow::Error> {
-    accumulate_response_with_policy_and_traffic(
-        upstream,
-        message_id,
-        model,
-        incomplete_response_policy,
-        None,
-    )
+    accumulate_response_with_policy_and_traffic(upstream, message_id, model, response_policy, None)
 }
 
 fn accumulate_response_with_policy_and_traffic(
     upstream: &[u8],
     message_id: &str,
     model: &str,
-    incomplete_response_policy: IncompleteResponsePolicy,
+    response_policy: ResponsePolicy,
     traffic: Option<&TrafficCapture>,
 ) -> Result<Value, anyhow::Error> {
-    let events = match reduce_upstream_bytes_with_policy(upstream, incomplete_response_policy) {
+    let events = match reduce_upstream_bytes_with_policy(upstream, response_policy) {
         Ok(events) => events,
         Err(err) => {
             write_reducer_error_capture(traffic, &err);

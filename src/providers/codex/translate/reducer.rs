@@ -4,7 +4,7 @@ use crate::providers::codex::events::{
     response_is_incomplete_terminal,
 };
 
-use super::IncompleteResponsePolicy;
+use super::ResponsePolicy;
 use super::read_rewrite::sanitize_read_args;
 use super::reasoning_signature::{PendingReasoning, ReasoningReplay, encode_reasoning_signature};
 use super::request::ResponsesInputItem;
@@ -54,6 +54,7 @@ pub struct CodexUsage {
     pub output_tokens: Option<u64>,
     pub input_tokens_details_cached: Option<u64>,
     pub output_tokens_details_reasoning: Option<u64>,
+    pub speed: Option<UsageSpeed>,
     /// Latest `codex.rate_limits` snapshot seen on the stream that produced
     /// this usage. Codex sends it as its own event before any usage exists,
     /// so the translator carries it here for the mapper.
@@ -301,12 +302,12 @@ pub fn finish_metadata_from_upstream(
 }
 
 pub fn reduce_upstream_bytes(input: &[u8]) -> Result<Vec<ReducerEvent>, UpstreamStreamError> {
-    reduce_upstream_bytes_with_policy(input, IncompleteResponsePolicy::Error)
+    reduce_upstream_bytes_with_policy(input, ResponsePolicy::Codex)
 }
 
 pub(crate) fn reduce_upstream_bytes_with_policy(
     input: &[u8],
-    incomplete_response_policy: IncompleteResponsePolicy,
+    response_policy: ResponsePolicy,
 ) -> Result<Vec<ReducerEvent>, UpstreamStreamError> {
     let sse_events = parse_sse_events(input);
     let mut out = Vec::new();
@@ -422,8 +423,7 @@ pub(crate) fn reduce_upstream_bytes_with_policy(
             });
         }
 
-        let allowed_incomplete = incomplete_response_policy
-            == IncompleteResponsePolicy::AllowMaxOutputTokens
+        let allowed_incomplete = response_policy == ResponsePolicy::OpenAiCompatible
             && is_standard_max_output_tokens_incomplete(&p);
         if !allowed_incomplete && let Some(failure) = classify_event_failure(&p) {
             let kind = match failure.kind {
@@ -857,7 +857,9 @@ pub(crate) fn reduce_upstream_bytes_with_policy(
                 .and_then(|r| r.get("id"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            final_usage = p.get("response").map(parse_codex_usage);
+            final_usage = p
+                .get("response")
+                .map(|response| parse_codex_usage(response, response_policy));
             if let Some(usage) = final_usage.as_mut() {
                 usage.rate_limits = latest_rate_limits.clone().map(Box::new);
             }
@@ -954,12 +956,22 @@ fn describe_open_blocks(
     out
 }
 
-fn parse_codex_usage(response: &serde_json::Value) -> CodexUsage {
-    let usage = match response.get("usage") {
-        Some(u) => u,
-        None => return CodexUsage::default(),
+pub(super) fn parse_codex_usage(
+    response: &serde_json::Value,
+    policy: ResponsePolicy,
+) -> CodexUsage {
+    let usage = &response["usage"];
+    // Only the terminal response reports the tier that actually served the request.
+    let speed = match (
+        policy,
+        response.get("service_tier").and_then(|v| v.as_str()),
+    ) {
+        (ResponsePolicy::Codex, Some("fast" | "priority" | "ultrafast")) => Some(UsageSpeed::Fast),
+        (ResponsePolicy::Codex, Some("default")) => Some(UsageSpeed::Standard),
+        _ => None,
     };
     CodexUsage {
+        speed,
         input_tokens: usage.get("input_tokens").and_then(|v| v.as_u64()),
         output_tokens: usage.get("output_tokens").and_then(|v| v.as_u64()),
         input_tokens_details_cached: usage
@@ -1095,6 +1107,7 @@ pub fn map_codex_usage_to_anthropic(
         output_tokens: usage.output_tokens.unwrap_or(0),
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: cached,
+        speed: usage.speed,
         server_tool_use: None,
         output_tokens_details: usage
             .output_tokens_details_reasoning
@@ -1116,8 +1129,17 @@ pub fn map_codex_usage_to_anthropic(
     result
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageSpeed {
+    Fast,
+    Standard,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AnthropicUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<UsageSpeed>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_creation_input_tokens: u64,
@@ -1445,7 +1467,7 @@ mod tests {
         );
         let out = reduce_upstream_bytes_with_policy(
             upstream.as_bytes(),
-            IncompleteResponsePolicy::AllowMaxOutputTokens,
+            ResponsePolicy::OpenAiCompatible,
         )
         .unwrap();
         let Some(ReducerEvent::Finish {
@@ -1482,7 +1504,7 @@ mod tests {
         );
         let err = reduce_upstream_bytes_with_policy(
             upstream.as_bytes(),
-            IncompleteResponsePolicy::AllowMaxOutputTokens,
+            ResponsePolicy::OpenAiCompatible,
         )
         .unwrap_err();
         assert_eq!(err.kind, UpstreamErrorKind::Transient);
@@ -1516,7 +1538,7 @@ mod tests {
             );
             let err = reduce_upstream_bytes_with_policy(
                 upstream.as_bytes(),
-                IncompleteResponsePolicy::AllowMaxOutputTokens,
+                ResponsePolicy::OpenAiCompatible,
             )
             .unwrap_err();
 
@@ -1593,7 +1615,7 @@ mod tests {
         );
         let out = reduce_upstream_bytes_with_policy(
             upstream.as_bytes(),
-            IncompleteResponsePolicy::AllowMaxOutputTokens,
+            ResponsePolicy::OpenAiCompatible,
         )
         .unwrap();
         let Some(ReducerEvent::Finish { stop_reason, .. }) = out.last() else {
@@ -1699,6 +1721,7 @@ mod tests {
             output_tokens: Some(50),
             input_tokens_details_cached: Some(20),
             output_tokens_details_reasoning: None,
+            speed: None,
             rate_limits: None,
         };
         let mapped = map_codex_usage_to_anthropic(&Some(usage), None);
@@ -1716,6 +1739,7 @@ mod tests {
             output_tokens: Some(50),
             input_tokens_details_cached: None,
             output_tokens_details_reasoning: Some(30),
+            speed: None,
             rate_limits: Some(Box::new(CodexRateLimits {
                 plan_type: Some("prolite".into()),
                 limit_reached: Some(false),

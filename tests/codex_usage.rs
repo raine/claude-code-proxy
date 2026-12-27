@@ -43,6 +43,42 @@ fn completed(usage: Value) -> Value {
 }
 
 #[test]
+fn usage_speed_reflects_only_the_reported_service_tier() {
+    for (tier, expected) in [
+        (json!("fast"), Some("fast")),
+        (json!("priority"), Some("fast")),
+        (json!("ultrafast"), Some("fast")),
+        (json!("default"), Some("standard")),
+        (json!("flex"), None),
+        (json!("auto"), None),
+        (json!("unknown"), None),
+        (json!(false), None),
+        (Value::Null, None),
+    ] {
+        let mut event = completed(json!({"input_tokens": 7, "output_tokens": 3}));
+        event["response"]["service_tier"] = tier.clone();
+        for usage in all_usage(vec![event]) {
+            assert_eq!(
+                usage.get("speed"),
+                expected.map(Value::from).as_ref(),
+                "{tier}"
+            );
+            assert_eq!(usage["input_tokens"], 7);
+            assert_eq!(usage["output_tokens"], 3);
+            assert!(usage.get("service_tier").is_none());
+        }
+    }
+}
+
+#[test]
+fn reported_tier_is_independent_of_token_usage() {
+    let event = json!({"type":"response.completed", "response":{"service_tier":"priority"}});
+    for usage in all_usage(vec![event]) {
+        assert_eq!(usage["speed"], "fast");
+    }
+}
+
+#[test]
 fn codex_usage_extensions_match_across_wire_formats() {
     let limits = json!({"plan_type":"plus", "rate_limits":{
         "limit_reached":false,
@@ -89,6 +125,7 @@ fn absent_or_malformed_usage_extensions_are_omitted() {
             json!({"type":"codex.rate_limits", "rate_limits":{"primary":{}, "secondary":false}}),
             completed(json!({"output_tokens_details":details})),
         ]) {
+            assert!(usage.get("speed").is_none());
             assert!(usage.get("output_tokens_details").is_none());
             assert!(usage.get("codex_rate_limits").is_none());
         }

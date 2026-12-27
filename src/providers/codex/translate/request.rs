@@ -602,10 +602,14 @@ fn translate_request_inner(
     }
 
     if apply_codex_config {
-        let service_tier = resolve_service_tier(opts.service_tier, &out.model)?;
-        if let Some(ref tier) = service_tier {
-            out.service_tier = Some(tier.clone());
-        }
+        let request_tier = req
+            .extra
+            .get("speed")
+            .and_then(Value::as_str)
+            .filter(|&speed| speed == "fast")
+            .map(normalize_service_tier)
+            .transpose()?;
+        out.service_tier = resolve_service_tier(opts.service_tier.or(request_tier), &out.model)?;
     }
 
     let effort = read_effort(req)?;

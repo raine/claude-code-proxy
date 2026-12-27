@@ -8,8 +8,8 @@ use futures_util::StreamExt;
 use crate::anthropic::schema::MessagesRequest;
 use crate::monitor::{MonitorHandle, usage_from_anthropic_sse};
 use crate::providers::codex::translate::{
-    IncompleteResponsePolicy, accumulate::accumulate_response_with_policy,
-    live_stream::LiveStreamTranslator, request::translate_openai_compatible_request,
+    ResponsePolicy, accumulate::accumulate_response_with_policy, live_stream::LiveStreamTranslator,
+    request::translate_openai_compatible_request,
 };
 use crate::providers::grok::translate::stream::SseDecoder;
 use crate::traffic::{StreamTrafficCapture, TrafficCapture};
@@ -38,7 +38,7 @@ pub fn accumulate_response(
         upstream,
         message_id,
         model,
-        IncompleteResponsePolicy::AllowMaxOutputTokens,
+        ResponsePolicy::OpenAiCompatible,
     )
 }
 
@@ -54,7 +54,7 @@ pub fn stream_body(
         upstream: upstream.into_stream(),
         decoder: SseDecoder::default(),
         translator: LiveStreamTranslator::new(message_id, model)
-            .with_incomplete_response_policy(IncompleteResponsePolicy::AllowMaxOutputTokens),
+            .with_response_policy(ResponsePolicy::OpenAiCompatible),
         pending_completion: None,
         done_seen: false,
         terminal: false,
@@ -297,7 +297,8 @@ mod tests {
         ResponsesStreamState {
             upstream,
             decoder: SseDecoder::default(),
-            translator: LiveStreamTranslator::new("msg_1", "gpt-5.6-luna"),
+            translator: LiveStreamTranslator::new("msg_1", "gpt-5.6-luna")
+                .with_response_policy(ResponsePolicy::OpenAiCompatible),
             pending_completion: None,
             done_seen: false,
             terminal: false,
@@ -309,6 +310,19 @@ mod tests {
             stream_capture: None,
             traffic: None,
         }
+    }
+
+    #[tokio::test]
+    async fn responses_do_not_interpret_service_tier_as_codex_speed() {
+        let wire = b"data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"priority\",\"usage\":{\"output_tokens\":1}}}\n\n";
+        let message = accumulate_response(wire, "msg_1", "gpt-5.6-luna").unwrap();
+        assert!(message["usage"].get("speed").is_none());
+
+        let mut state = test_state(futures_util::stream::iter([Ok(Bytes::from_static(wire))]));
+        let output = state.next_output().await.unwrap();
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("message_delta"));
+        assert!(!text.contains(r#""speed""#));
     }
 
     #[tokio::test]
@@ -417,6 +431,7 @@ mod tests {
     fn request_uses_standard_responses_fields_without_codex_lane_metadata() {
         let body: MessagesRequest = serde_json::from_value(json!({
             "model": "opencode-go/gpt-5.6-luna",
+            "speed": "fast",
             "max_tokens": 2048,
             "output_config": {"effort": "xhigh"},
             "messages": [{"role": "user", "content": "hello"}]
@@ -431,6 +446,7 @@ mod tests {
         assert_eq!(translated["reasoning"]["effort"], "xhigh");
         assert_eq!(translated["reasoning"]["summary"], "auto");
         assert_eq!(translated["prompt_cache_key"], "session-1");
+        assert!(translated.get("speed").is_none());
         assert!(translated.get("service_tier").is_none());
         assert!(translated.get("client_metadata").is_none());
     }

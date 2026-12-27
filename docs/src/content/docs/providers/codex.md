@@ -42,11 +42,34 @@ The proxy does not fetch models or read Codex CLI credentials.
 
 Claude-style aliases map to Codex models: `haiku` and `claude-haiku-*` to `gpt-6-luna`, `sonnet` and `claude-sonnet-*` to `gpt-5.6-terra`, and `opus`, `fable`, `claude-opus-*` (including `claude-opus-5-5`), and `claude-fable-*` to `gpt-6-sol`.
 
-Append `-fast` to any registered Codex model to request `service_tier: "priority"`. For example, `gpt-6-sol-fast` selects `gpt-6-sol` with fast service.
+### Toggle fast mode in Claude Code
+
+Use a model without a suffix, such as `gpt-6.3-astra`, and leave the service tier
+unset. For `/v1/messages` requests routed to Codex Responses, the proxy translates
+`speed: "fast"` to `service_tier: "priority"` without changing the model. Turning
+`/fast` off returns to the default tier. The fast-mode beta header alone does not
+enable it. Forced standalone web searches use a separate endpoint without tiers.
+
+Claude Code may not recognize custom model IDs as fast-capable. To declare support
+for a dedicated Codex session, start Claude Code with:
+
+```sh
+CLAUDE_CODE_MODEL_CAPABILITIES=fast_mode claude --model gpt-6.3-astra
+```
+
+This declares the capability; use `/fast` to enable it. The setting also applies
+if you switch models in that session, so avoid exporting it globally. If your
+gateway uses placeholder credentials and the client-side organization check
+doesn't apply, you can also set
+`CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK=1`. This only skips the [client-side check](https://code.claude.com/docs/en/fast-mode#use-fast-mode-behind-proxies-and-llm-gateways).
+
+### Select a fixed service tier
+
+If your client doesn't send `speed`, append `-fast` to any registered Codex model to request `service_tier: "priority"`. For example, `gpt-6-sol-fast` selects `gpt-6-sol` with fast service.
 
 Append `-ultrafast` to a model that offers the ultrafast tier to request `service_tier: "ultrafast"`. `gpt-6-astra` and `gpt-6.1-sol` offer it today, so `gpt-6-astra-ultrafast` and `gpt-6.1-sol-ultrafast` are the ultrafast IDs.
 
-On `/v1/messages`, `CCP_CODEX_SERVICE_TIER` or `codex.serviceTier` takes precedence over either suffix. A forced `ultrafast` applies to models that offer it, and the proxy requests `priority` for the others. The OpenAI-compatible routes use only the suffix or, on `/v1/responses`, the request's own `service_tier`.
+On `/v1/messages`, the proxy checks `CCP_CODEX_SERVICE_TIER`, `codex.serviceTier`, the model suffix, then `speed: "fast"`, in that order. Turning `/fast` off does not override a fixed tier. A forced `ultrafast` applies to models that offer it, and the proxy requests `priority` for the others. The OpenAI-compatible routes use only the suffix or, on `/v1/responses`, the request's own `service_tier`.
 
 ## Reasoning
 
@@ -57,6 +80,11 @@ When reasoning is enabled, the proxy requests an automatic reasoning summary and
 Claude Code summary compaction requests are capped at low effort by default because they perform extraction over a large transcript. `CCP_COMPACT_EFFORT=off` disables the cap, `none` removes reasoning, and another valid effort sets a different maximum. The cap never raises effort.
 
 ## Usage reporting
+
+The proxy reports `usage.speed` in the final message or streaming `message_delta`
+based on the tier Codex actually reports, not the tier requested. `fast`,
+`priority`, and `ultrafast` map to `"fast"`, and `default` maps to `"standard"`.
+If Codex reports another tier or omits it, the proxy omits `usage.speed`.
 
 Terminal `/v1/messages` usage includes Codex reasoning counts in
 `output_tokens_details.thinking_tokens` and `output_tokens_details.reasoning_tokens`
