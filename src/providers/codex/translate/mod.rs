@@ -10,7 +10,7 @@ pub mod stream;
 pub mod web_search_compat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IncompleteResponsePolicy {
-    Error,
-    AllowMaxOutputTokens,
+pub(crate) enum ResponsePolicy {
+    Codex,
+    OpenAiCompatible,
 }

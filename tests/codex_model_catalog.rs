@@ -1,5 +1,6 @@
 //! Process-level regression with isolated catalog, credentials and loopback upstream.
 use axum::{Json, Router, http::HeaderMap, routing::post};
+use claude_code_proxy::anthropic::sse::parse_sse_events;
 use serde_json::{Value, json};
 use std::{
     process::{Child, Command, Stdio},
@@ -82,6 +83,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             tx.send((headers, body.clone())).unwrap();
             let event = json!({"type":"response.completed","response":{
                 "id":"resp-fixture","object":"response","status":"completed", "model":body["model"],
+                "service_tier":"default",
                 "output":[{"type":"message","id":"msg_fixture","role":"assistant","status":"completed",
                     "content":[{"type":"output_text","text":"synthetic ok","annotations":[]}]}],
                 "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}});
@@ -224,6 +226,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         assert!(headers.contains_key("x-openai-internal-codex-responses-lite"));
         assert!(body.get("client_metadata").is_some());
     }
+    check_messages_fast_mode(&dir, &client, &url, &mut rx).await;
     for full_lane in [false, true] {
         std::fs::write(
             dir.path().join("config.json"),
@@ -321,4 +324,120 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
     assert!(!listing.contains("gpt-test-added"));
     assert!(listing.contains("gpt-6.1-terra"));
     upstream_task.abort();
+}
+
+async fn check_messages_fast_mode(
+    dir: &TempDir,
+    client: &reqwest::Client,
+    url: &str,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(HeaderMap, Value)>,
+) {
+    // Toggle Fast on the same proxy without changing the model or leaking state.
+    let astra = "gpt-6.3-astra";
+    let fast_alias = "gpt-6.3-astra-fast";
+    let mut send_message = async |mut request: Value, beta: bool| {
+        request["max_tokens"] = json!(64);
+        request["messages"] = json!([{"role":"user","content":"synthetic"}]);
+        let mut post = client.post(format!("{url}/v1/messages"));
+        if beta {
+            post = post.header("anthropic-beta", "fast-mode-2026-02-01");
+        }
+        let response = post.json(&request).send().await.unwrap();
+        let status = response.status();
+        let streaming = request["stream"] == true;
+        if streaming {
+            assert!(
+                response.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/event-stream")
+            );
+        }
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{request}: {status} {text}");
+        // The fixture reports default even when the request selected priority.
+        let message = if streaming {
+            let events = parse_sse_events(text.as_bytes());
+            assert_eq!(
+                events.last().and_then(|e| e.event.as_deref()),
+                Some("message_stop")
+            );
+            assert!(
+                !events.iter().any(|e| e.event.as_deref() == Some("error")),
+                "{text}"
+            );
+            let delta = events
+                .iter()
+                .find(|e| e.event.as_deref() == Some("message_delta"))
+                .expect("terminal message_delta");
+            serde_json::from_str(&delta.data).unwrap()
+        } else {
+            let message: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(message["type"], "message");
+            message
+        };
+        assert_eq!(message["usage"]["speed"], "standard", "{request}");
+        let (headers, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.get("speed").is_none(), "{request}");
+        (headers, body)
+    };
+    for (requested, speed, model, tier) in [
+        (astra, None, astra, None),
+        (astra, Some(json!("fast")), astra, Some("priority")),
+        (astra, Some(json!("standard")), astra, None),
+        (astra, Some(json!("flex")), astra, None),
+        (astra, Some(json!("FAST")), astra, None),
+        (astra, Some(json!(true)), astra, None),
+        (fast_alias, None, astra, Some("priority")),
+        (fast_alias, Some(json!("fast")), astra, Some("priority")),
+        (fast_alias, Some(json!("standard")), astra, Some("priority")),
+        (
+            "gpt-6.1-sol-ultrafast",
+            Some(json!("fast")),
+            "gpt-6.1-sol",
+            Some("ultrafast"),
+        ),
+    ] {
+        let mut request = json!({"model":requested});
+        if let Some(speed) = &speed {
+            request["speed"] = speed.clone();
+        }
+        let (_, body) = send_message(request, false).await;
+        assert_eq!(body["model"], model, "{requested} {speed:?}");
+        assert_eq!(
+            body.get("service_tier"),
+            tier.map(Value::from).as_ref(),
+            "{requested} {speed:?}"
+        );
+    }
+    let (_, body) = send_message(json!({"model":astra}), true).await;
+    assert!(body.get("service_tier").is_none());
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({"codex":{"serviceTier":"flex"}}).to_string(),
+    )
+    .unwrap();
+    let (_, body) = send_message(json!({"model":astra,"speed":"fast"}), false).await;
+    assert_eq!(body["service_tier"], "flex");
+    for full_lane in [false, true] {
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({"codex":{"fullLane":full_lane}}).to_string(),
+        )
+        .unwrap();
+        for stream in [false, true] {
+            let (headers, body) =
+                send_message(json!({"model":astra,"speed":"fast","stream":stream}), false).await;
+            assert_eq!(body["model"], astra);
+            assert_eq!(body["service_tier"], "priority");
+            assert_eq!(
+                headers.contains_key("x-openai-internal-codex-responses-lite"),
+                !full_lane
+            );
+        }
+    }
+    std::fs::remove_file(dir.path().join("config.json")).unwrap();
 }

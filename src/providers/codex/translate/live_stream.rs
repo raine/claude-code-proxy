@@ -6,12 +6,12 @@ use crate::providers::codex::events::{
 };
 use crate::traffic::TrafficCapture;
 
-use super::IncompleteResponsePolicy;
+use super::ResponsePolicy;
 use super::read_rewrite::sanitize_read_args;
 use super::reasoning_signature::{PendingReasoning, encode_reasoning_signature};
 use super::reducer::{
     CodexRateLimits, CodexUsage, STOP_END_TURN, STOP_MAX_TOKENS, STOP_TOOL_USE,
-    map_codex_usage_to_anthropic, parse_codex_rate_limits,
+    map_codex_usage_to_anthropic, parse_codex_rate_limits, parse_codex_usage,
 };
 
 const BUFFERED_READ_REPAIR_TRAILING_WHITESPACE_BYTES: usize = 1_024;
@@ -71,7 +71,7 @@ pub struct LiveStreamTranslator {
     // Seeds Claude Code's live subagent counter until the provider returns
     // authoritative usage in the terminal message_delta.
     estimated_input_tokens: u64,
-    incomplete_response_policy: IncompleteResponsePolicy,
+    response_policy: ResponsePolicy,
     finished: bool,
     // Latest `codex.rate_limits` event seen on this stream; handed to the
     // usage mapper at finish so the terminal usage block carries the meter.
@@ -104,17 +104,14 @@ impl LiveStreamTranslator {
             deferred_text: Vec::new(),
             semantic_output_started: false,
             estimated_input_tokens,
-            incomplete_response_policy: IncompleteResponsePolicy::Error,
+            response_policy: ResponsePolicy::Codex,
             finished: false,
             rate_limits: None,
         }
     }
 
-    pub(crate) fn with_incomplete_response_policy(
-        mut self,
-        policy: IncompleteResponsePolicy,
-    ) -> Self {
-        self.incomplete_response_policy = policy;
+    pub(crate) fn with_response_policy(mut self, policy: ResponsePolicy) -> Self {
+        self.response_policy = policy;
         self
     }
 
@@ -130,8 +127,7 @@ impl LiveStreamTranslator {
         let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let mut out = Vec::new();
 
-        let allowed_incomplete = self.incomplete_response_policy
-            == IncompleteResponsePolicy::AllowMaxOutputTokens
+        let allowed_incomplete = self.response_policy == ResponsePolicy::OpenAiCompatible
             && is_standard_max_output_tokens_incomplete(payload);
         if !allowed_incomplete && let Some(failure) = classify_event_failure(payload) {
             return Err(failure.message);
@@ -918,12 +914,13 @@ impl LiveStreamTranslator {
         self.close_open_blocks(traffic, out);
         self.emit_web_searches(traffic, out);
         self.ensure_message_start(traffic, out);
-        let mut usage = payload.get("response").map(parse_codex_usage);
+        let mut usage = payload
+            .get("response")
+            .map(|response| parse_codex_usage(response, self.response_policy));
         if let Some(usage) = usage.as_mut() {
             usage.rate_limits = self.rate_limits.clone().map(Box::new);
         }
-        let stop_reason = if self.incomplete_response_policy
-            == IncompleteResponsePolicy::AllowMaxOutputTokens
+        let stop_reason = if self.response_policy == ResponsePolicy::OpenAiCompatible
             && is_standard_max_output_tokens_incomplete(payload)
         {
             STOP_MAX_TOKENS
@@ -1102,26 +1099,6 @@ fn output_index(payload: &serde_json::Value) -> usize {
         .get("output_index")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize
-}
-
-fn parse_codex_usage(response: &serde_json::Value) -> CodexUsage {
-    let usage = match response.get("usage") {
-        Some(u) => u,
-        None => return CodexUsage::default(),
-    };
-    CodexUsage {
-        input_tokens: usage.get("input_tokens").and_then(|v| v.as_u64()),
-        output_tokens: usage.get("output_tokens").and_then(|v| v.as_u64()),
-        input_tokens_details_cached: usage
-            .get("input_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(|v| v.as_u64()),
-        output_tokens_details_reasoning: usage
-            .get("output_tokens_details")
-            .and_then(|d| d.get("reasoning_tokens"))
-            .and_then(|v| v.as_u64()),
-        rate_limits: None,
-    }
 }
 
 fn repair_whitespace_stalled_read_args(
@@ -1348,7 +1325,7 @@ mod tests {
     #[test]
     fn standard_responses_policy_maps_max_output_tokens_to_message_stop() {
         let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.6-luna")
-            .with_incomplete_response_policy(IncompleteResponsePolicy::AllowMaxOutputTokens);
+            .with_response_policy(ResponsePolicy::OpenAiCompatible);
         let out = translator
             .accept(
                 &json!({
@@ -1374,7 +1351,7 @@ mod tests {
     fn standard_responses_policy_rejects_other_incomplete_reasons() {
         for reason in ["content_filter", "unknown"] {
             let mut translator = LiveStreamTranslator::new("msg_1", "gpt-5.6-luna")
-                .with_incomplete_response_policy(IncompleteResponsePolicy::AllowMaxOutputTokens);
+                .with_response_policy(ResponsePolicy::OpenAiCompatible);
             assert!(
                 translator
                     .accept(
